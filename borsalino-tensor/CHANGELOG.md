@@ -6,6 +6,44 @@ follows [Semantic Versioning](https://semver.org).
 
 ## [Unreleased]
 
+### Added — T2d-2: the consumer-facing typed execution API (feature `gpu`)
+
+- `gpu::typed::GpuTensor<B>` — a typed, device-resident f32 tensor
+  (owning `GpuBuffer` + row-major layout + `Arc<TensorGpu>`): upload
+  once (`from_host`), read back once (`to_host`), op methods borrow
+  operands and allocate only the output. `TensorGpu::into_shared` makes
+  the executor shareable; its pipeline caches moved behind `RefCell`
+  so every entry takes `&self` (the harness entries keep their
+  behavior; `&mut` callers coerce).
+- `gpu::typed::GpuTensorRef<'a>` — a borrowed operand: a
+  `GpuBufferView` + layout, produced by `GpuTensor::as_ref` or the
+  weight store. Empty tensors are view-less (zero-length storage
+  bindings are invalid); ops settle the empty contracts before
+  binding, returning the CONTRACT VALUES the kernels compute (sum of
+  empty = `0.0`, zero-inner-dim GEMM = zeros, zero-row norms/means =
+  zeros; `max` of empty still rejects) — each pinned against the
+  harness door's dispatched result, bit-for-bit.
+- `gpu::weights::WeightStore` — a Katakuri checkpoint's whole data
+  section as ONE device buffer, entries bound as per-entry views
+  (T2d-1's substrate primitive): `device` (one upload; the
+  `ValidatedCheckpoint` flow) and `pinned` (unified-memory zero-copy,
+  host bytes borrowed through the pin handle), `get(name)` lending a
+  `GpuTensorRef`. Entry offsets are checked against
+  `GpuBackend::storage_offset_alignment` at build (a new trait method
+  — default 4, Vulkan overridden with the device limit; the 5080
+  reports 16) and misaligned entries reject with the entry's name and
+  the limit: the store reports, it does not silently repack.
+- Ops through the typed door: `relu`, `add`/`mul`/`broadcast_div`
+  (broadcast included, stride-mapped), `gather` (indices upload per
+  call by design), `sum`, `max`, `rowwise_l2_norm`, `masked_mean`,
+  `matmul`, `batched_matmul` — every one behind the same four-layer
+  gate as the harness entries.
+- The flagship equivalence: a chained `matmul → relu → sum` through
+  the typed door equals the same chain through the harness door
+  bit-for-bit on the same backend instance; mutation-verified
+  (output-first binding, a 4-byte store-offset shift, and a lying
+  empty-sum contract each kill their test).
+
 ### Fixed — T2c review round 1
 
 - Overflow-class shapes panicked before the zero could matter (r1 P1):

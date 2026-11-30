@@ -1,0 +1,665 @@
+// Copyright (C) 2026 Industrial Algebra
+// SPDX-License-Identifier: Apache-2.0
+#![cfg(feature = "gpu")]
+
+//! Typed-execution API tests (T2d-2) — the `GpuTensor` door.
+//!
+//! Two families:
+//!
+//! 1. **Oracles** — every typed op against an independently written
+//!    host reference (the same discipline as gpu_l0/l1/l2, through the
+//!    typed door: upload once, op, read back once).
+//! 2. **The door itself** — the chained no-round-trip equivalence
+//!    (typed chain == harness chain, bit-for-bit), the
+//!    empty-operand contract values pinned against the harness
+//!    entries' dispatched results, the weight store over section
+//!    views, and determinism.
+//!
+//! GPU tests skip without a device (the `gpu()` helper);
+//! `BORSALINO_TENSOR_REQUIRE_GPU=1` makes the skip a failure.
+
+use borsalino::GpuBackend as _;
+use borsalino_tensor::gpu::TensorGpu;
+use borsalino_tensor::gpu::typed::GpuTensor;
+use borsalino_tensor::gpu::weights::WeightStore;
+use borsalino_tensor::layout::Shape;
+
+fn gpu() -> Option<impl borsalino::GpuBackend> {
+    match borsalino::init() {
+        Ok(b) => Some(b),
+        Err(e) => {
+            assert!(
+                std::env::var("BORSALINO_TENSOR_REQUIRE_GPU").is_err(),
+                "BORSALINO_TENSOR_REQUIRE_GPU is set but backend init failed: {e}"
+            );
+            eprintln!("skipping: no GPU backend ({e})");
+            None
+        }
+    }
+}
+
+/// A backend whose every call fails — the guards under test run BEFORE
+/// any backend call (the #74 r1 technique, carried into T2d-2).
+struct ErrBackend;
+
+impl borsalino::GpuBackend for ErrBackend {
+    fn init() -> borsalino::Result<Self> {
+        Err(borsalino::GpuError::NoBackend)
+    }
+    fn compile(&self, _entry: &str, _wgsl: &str) -> borsalino::Result<borsalino::ComputePipeline> {
+        Err(borsalino::GpuError::NoBackend)
+    }
+    fn create_buffer<T: borsalino::bytemuck::Pod>(
+        &self,
+        _data: &[T],
+    ) -> borsalino::Result<borsalino::GpuBuffer> {
+        Err(borsalino::GpuError::NoBackend)
+    }
+    fn create_buffer_uninit<T: borsalino::bytemuck::Pod>(
+        &self,
+        _len: usize,
+    ) -> borsalino::Result<borsalino::GpuBuffer> {
+        Err(borsalino::GpuError::NoBackend)
+    }
+    fn dispatch(
+        &self,
+        _pipeline: &borsalino::ComputePipeline,
+        _buffers: &[&borsalino::GpuBuffer],
+        _workgroups: (u32, u32, u32),
+    ) -> borsalino::Result<()> {
+        Err(borsalino::GpuError::NoBackend)
+    }
+    fn dispatch_ex(
+        &self,
+        _pipeline: &borsalino::ComputePipeline,
+        _buffers: &[&borsalino::GpuBuffer],
+        _workgroups: (u32, u32, u32),
+        _threads_per_group: (u32, u32, u32),
+    ) -> borsalino::Result<()> {
+        Err(borsalino::GpuError::NoBackend)
+    }
+    fn dispatch_v_ex(
+        &self,
+        _pipeline: &borsalino::ComputePipeline,
+        _views: &[borsalino::GpuBufferView<'_>],
+        _workgroups: (u32, u32, u32),
+        _threads_per_group: (u32, u32, u32),
+    ) -> borsalino::Result<()> {
+        Err(borsalino::GpuError::NoBackend)
+    }
+    fn read_buffer<T: borsalino::bytemuck::Pod>(
+        &self,
+        _buffer: &borsalino::GpuBuffer,
+    ) -> borsalino::Result<Vec<T>> {
+        Err(borsalino::GpuError::NoBackend)
+    }
+    fn timestamp(&self) -> borsalino::Result<u64> {
+        Err(borsalino::GpuError::NoBackend)
+    }
+}
+
+// ── helpers ───────────────────────────────────────────────────────────
+
+fn bits(v: &[f32]) -> Vec<u32> {
+    v.iter().map(|f| f.to_bits()).collect()
+}
+
+// ── Construction ──────────────────────────────────────────────────────
+
+#[test]
+#[serial_test::serial]
+fn typed_roundtrip_is_bit_identical() {
+    let Some(backend) = gpu() else { return };
+    let ctx = TensorGpu::new(backend).into_shared();
+    let data: Vec<f32> = (0..24).map(|i| (i % 7) as f32 * 0.25 - 1.0).collect();
+    let t =
+        GpuTensor::from_host(&ctx, &data, &Shape::new(&[4, 6]).expect("fixture")).expect("upload");
+    assert_eq!(bits(&t.to_host().expect("readback")), bits(&data));
+}
+
+#[test]
+#[serial_test::serial]
+fn typed_from_host_span_mismatch_rejects() {
+    let Some(backend) = gpu() else { return };
+    let ctx = TensorGpu::new(backend).into_shared();
+    let err = GpuTensor::from_host(&ctx, &[1.0; 5], &Shape::new(&[2, 3]).expect("fixture"))
+        .expect_err("span mismatch");
+    assert!(
+        matches!(
+            err,
+            borsalino_tensor::error::TensorError::ByteLenMismatch { .. }
+        ),
+        "{err:?}"
+    );
+}
+
+#[test]
+fn typed_upload_failure_maps_to_gpu_dispatch() {
+    // CPU-only: the ErrBackend rejects the upload itself.
+    let ctx = TensorGpu::new(ErrBackend).into_shared();
+    let err = GpuTensor::from_host(&ctx, &[1.0, 2.0], &Shape::new(&[2]).expect("fixture"))
+        .expect_err("upload fails");
+    assert!(
+        matches!(err, borsalino_tensor::error::TensorError::GpuDispatch { op, .. } if op == "GpuTensor::from_host"),
+        "{err:?}"
+    );
+}
+
+// ── Op oracles through the typed door ─────────────────────────────────
+
+#[test]
+#[serial_test::serial]
+fn typed_relu_matches_reference() {
+    let Some(backend) = gpu() else { return };
+    let ctx = TensorGpu::new(backend).into_shared();
+    let data: Vec<f32> = vec![-2.0, -0.0, 0.0, 0.5, -1.5, 3.0];
+    let t = GpuTensor::from_host(&ctx, &data, &Shape::new(&[6]).expect("fixture")).expect("upload");
+    let got = t.relu().expect("relu").to_host().expect("readback");
+    let want: Vec<f32> = data.iter().map(|x| x.max(0.0)).collect();
+    // The comparison-form contract: -0.0 vs +0.0 pinned by bits.
+    assert_eq!(bits(&got), bits(&want));
+}
+
+#[test]
+#[serial_test::serial]
+fn typed_add_and_mul_match_reference() {
+    let Some(backend) = gpu() else { return };
+    let ctx = TensorGpu::new(backend).into_shared();
+    let lhs: Vec<f32> = (0..6).map(|i| i as f32 * 0.5 - 1.0).collect();
+    let rhs: Vec<f32> = (0..6).map(|i| -(i as f32) * 0.25 + 0.5).collect();
+    let l =
+        GpuTensor::from_host(&ctx, &lhs, &Shape::new(&[2, 3]).expect("fixture")).expect("upload");
+    let r =
+        GpuTensor::from_host(&ctx, &rhs, &Shape::new(&[2, 3]).expect("fixture")).expect("upload");
+
+    let got = l.add(&r.as_ref()).expect("add").to_host().expect("rb");
+    let want: Vec<f32> = lhs.iter().zip(&rhs).map(|(a, b)| a + b).collect();
+    assert_eq!(bits(&got), bits(&want));
+
+    let got = l.mul(&r.as_ref()).expect("mul").to_host().expect("rb");
+    let want: Vec<f32> = lhs.iter().zip(&rhs).map(|(a, b)| a * b).collect();
+    assert_eq!(bits(&got), bits(&want));
+}
+
+#[test]
+#[serial_test::serial]
+fn typed_broadcast_add_matches_reference() {
+    let Some(backend) = gpu() else { return };
+    let ctx = TensorGpu::new(backend).into_shared();
+    // [2,3] + [1,3]: the row broadcasts, stride-mapped.
+    let lhs: Vec<f32> = vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
+    let row: Vec<f32> = vec![10.0, 20.0, 30.0];
+    let l =
+        GpuTensor::from_host(&ctx, &lhs, &Shape::new(&[2, 3]).expect("fixture")).expect("upload");
+    let r =
+        GpuTensor::from_host(&ctx, &row, &Shape::new(&[1, 3]).expect("fixture")).expect("upload");
+    let got = l.add(&r.as_ref()).expect("broadcast add");
+    let got = got.to_host().expect("rb");
+    let want: Vec<f32> = lhs
+        .chunks(3)
+        .flat_map(|c| c.iter().zip(&row).map(|(a, b)| a + b))
+        .collect();
+    assert_eq!(bits(&got), bits(&want));
+    assert_eq!(got.len(), 6);
+}
+
+#[test]
+#[serial_test::serial]
+fn typed_gather_matches_reference_and_rejects_oob() {
+    let Some(backend) = gpu() else { return };
+    let ctx = TensorGpu::new(backend).into_shared();
+    // A 5-row vocab table, 2 columns.
+    let table: Vec<f32> = (0..10).map(|i| i as f32 * 0.5).collect();
+    let t =
+        GpuTensor::from_host(&ctx, &table, &Shape::new(&[5, 2]).expect("fixture")).expect("upload");
+    let indices = vec![0u32, 4, 2, 4, 1, 3];
+    let got = t.gather(&indices).expect("gather").to_host().expect("rb");
+    let want: Vec<f32> = indices
+        .iter()
+        .flat_map(|&row| table[(row * 2) as usize..(row * 2 + 2) as usize].iter())
+        .copied()
+        .collect();
+    assert_eq!(bits(&got), bits(&want));
+
+    // Index validation BEFORE dispatch (the CPU gate, host-side).
+    let bad = [0u32, 5];
+    let err = t.gather(&bad).expect_err("row 5 of 5");
+    assert!(
+        matches!(
+            err,
+            borsalino_tensor::error::TensorError::IndexOutOfRange {
+                index: 5,
+                rows: 5,
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+}
+
+#[test]
+#[serial_test::serial]
+fn typed_sum_and_max_match_reference() {
+    let Some(backend) = gpu() else { return };
+    let ctx = TensorGpu::new(backend).into_shared();
+    let data: Vec<f32> = vec![1.5, -2.5, 3.0, -0.5, 0.0];
+    let t = GpuTensor::from_host(&ctx, &data, &Shape::new(&[5]).expect("fixture")).expect("upload");
+
+    let got = t.sum().expect("sum").to_host().expect("rb");
+    // Independent reference: strict left-to-right with mul_add terms —
+    // same order the kernel accumulates.
+    let mut acc = 0.0f32;
+    for x in data.iter().copied() {
+        acc = acc.mul_add(1.0, x);
+    }
+    assert_eq!(got.len(), 1);
+    assert_eq!(bits(&got), bits(&[acc]));
+
+    let got = t.max().expect("max").to_host().expect("rb");
+    let want = data.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    assert_eq!(got.len(), 1);
+    assert_eq!(bits(&got), bits(&[want]));
+}
+
+#[test]
+#[serial_test::serial]
+fn typed_rowwise_l2_norm_matches_reference() {
+    let Some(backend) = gpu() else { return };
+    let ctx = TensorGpu::new(backend).into_shared();
+    let data: Vec<f32> = vec![3.0, 4.0, 5.0, 12.0, 0.0, 0.0];
+    let t =
+        GpuTensor::from_host(&ctx, &data, &Shape::new(&[3, 2]).expect("fixture")).expect("upload");
+    let got = t.rowwise_l2_norm().expect("norm").to_host().expect("rb");
+    // sqrt is architecture-precision (≤2 ulp) — compare by class and
+    // closeness, not bits (the T2b seam, unchanged by the door).
+    assert_eq!(got.len(), 3);
+    assert!((got[0] - 5.0).abs() <= 2.0 * f32::EPSILON * 5.0);
+    assert!((got[1] - 13.0).abs() <= 2.0 * f32::EPSILON * 13.0);
+    assert_eq!(got[2], 0.0);
+}
+
+#[test]
+#[serial_test::serial]
+fn typed_masked_mean_matches_reference() {
+    let Some(backend) = gpu() else { return };
+    let ctx = TensorGpu::new(backend).into_shared();
+    // [1,3,2] values, [1,3] mask with the middle token masked out.
+    let values: Vec<f32> = vec![1.0, 2.0, 10.0, 20.0, 3.0, 6.0];
+    let mask: Vec<f32> = vec![1.0, 0.0, 1.0];
+    let v = GpuTensor::from_host(&ctx, &values, &Shape::new(&[1, 3, 2]).expect("fixture"))
+        .expect("upload");
+    let m =
+        GpuTensor::from_host(&ctx, &mask, &Shape::new(&[1, 3]).expect("fixture")).expect("upload");
+    let got = v
+        .masked_mean(&m.as_ref())
+        .expect("mean")
+        .to_host()
+        .expect("rb");
+    // Columns: (1+3)/2 = 2.0, (2+6)/2 = 4.0 — division is
+    // architecture-precision (1 ulp), compare with tolerance.
+    assert_eq!(got.len(), 2);
+    assert!((got[0] - 2.0).abs() <= 2.0 * f32::EPSILON * 2.0);
+    assert!((got[1] - 4.0).abs() <= 2.0 * f32::EPSILON * 4.0);
+}
+
+#[test]
+#[serial_test::serial]
+fn typed_matmul_and_batched_match_reference() {
+    let Some(backend) = gpu() else { return };
+    let ctx = TensorGpu::new(backend).into_shared();
+    // 3x2 x 2x4 with small exact products.
+    let lhs: Vec<f32> = vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
+    let rhs: Vec<f32> = vec![1.0, 0.0, 0.5, 2.0, 0.0, 1.0, 3.0, 0.0];
+    let l =
+        GpuTensor::from_host(&ctx, &lhs, &Shape::new(&[3, 2]).expect("fixture")).expect("upload");
+    let r =
+        GpuTensor::from_host(&ctx, &rhs, &Shape::new(&[2, 4]).expect("fixture")).expect("upload");
+    let got = l
+        .matmul(&r.as_ref())
+        .expect("matmul")
+        .to_host()
+        .expect("rb");
+    let mut want = vec![0.0f32; 12];
+    for (i, w) in want.iter_mut().enumerate() {
+        let row = i / 4;
+        let col = i % 4;
+        let mut acc = 0.0f32;
+        for k in 0..2 {
+            // mul_add(a, b, c) = a*b + c: the term is lhs*rhs, acc is c.
+            acc = lhs[row * 2 + k].mul_add(rhs[k * 4 + col], acc);
+        }
+        *w = acc;
+    }
+    assert_eq!(bits(&got), bits(&want));
+
+    // Batched: [1,1,2,2] x [1,1,2,2] — same numbers per slice.
+    let bl: Vec<f32> = vec![1.0, 2.0, 3.0, 4.0];
+    let br: Vec<f32> = vec![1.0, 0.0, 0.0, 1.0];
+    let l = GpuTensor::from_host(&ctx, &bl, &Shape::new(&[1, 1, 2, 2]).expect("fixture"))
+        .expect("upload");
+    let r = GpuTensor::from_host(&ctx, &br, &Shape::new(&[1, 1, 2, 2]).expect("fixture"))
+        .expect("upload");
+    let got = l
+        .batched_matmul(&r.as_ref())
+        .expect("batched")
+        .to_host()
+        .expect("rb");
+    let want: Vec<f32> = vec![1.0, 2.0, 3.0, 4.0];
+    assert_eq!(bits(&got), bits(&want));
+}
+
+// ── The flagship: chained no-round-trip equivalence ────────────────────
+
+#[test]
+#[serial_test::serial]
+fn typed_chain_equals_harness_chain_bit_for_bit() {
+    let Some(backend) = gpu() else { return };
+    // SAME backend instance drives both doors — the harness door and
+    // the typed door share the executor.
+    let ctx = TensorGpu::new(backend).into_shared();
+
+    let lhs: Vec<f32> = (0..12).map(|i| (i % 5) as f32 * 0.5).collect();
+    let rhs: Vec<f32> = (0..8).map(|i| (i % 3) as f32 * 0.25).collect();
+
+    // Typed door: upload once, chain device-side, read back once.
+    let l =
+        GpuTensor::from_host(&ctx, &lhs, &Shape::new(&[3, 4]).expect("fixture")).expect("upload");
+    let r =
+        GpuTensor::from_host(&ctx, &rhs, &Shape::new(&[4, 2]).expect("fixture")).expect("upload");
+    let prod = l.matmul(&r.as_ref()).expect("matmul");
+    let activated = prod.relu().expect("relu");
+    let summed = activated.sum().expect("sum");
+    let typed_out = summed.to_host().expect("readback");
+
+    // Harness door: the same chain with host slices per step.
+    let ls = Shape::new(&[3, 4]).expect("fixture");
+    let rs = Shape::new(&[4, 2]).expect("fixture");
+    let prod = ctx.execute_matmul(&lhs, &rhs, &[&ls, &rs]).expect("matmul");
+    let prod_shape = Shape::new(&[3, 2]).expect("fixture");
+    let activated = ctx
+        .execute_unary::<borsalino_tensor::ops::l3::Relu>(&prod, prod.len(), &[&prod_shape])
+        .expect("relu");
+    let summed = ctx.execute_sum(&activated, &prod_shape).expect("sum");
+
+    assert_eq!(
+        bits(&typed_out),
+        bits(&summed),
+        "the typed chain must equal the harness chain bit-for-bit"
+    );
+}
+
+// ── Empty-operand contracts, pinned against the harness door ──────────
+
+#[test]
+#[serial_test::serial]
+fn typed_empty_contracts_match_harness_dispatched_results() {
+    let Some(backend) = gpu() else { return };
+    let ctx = TensorGpu::new(backend).into_shared();
+
+    // sum of empty == harness's dispatched scalar (the kernel computes
+    // 0.0 for zero terms).
+    let empty =
+        GpuTensor::from_host(&ctx, &[], &Shape::new(&[0]).expect("fixture")).expect("upload");
+    let got = empty.sum().expect("empty sum").to_host().expect("rb");
+    let shape = Shape::new(&[0]).expect("fixture");
+    let want = ctx.execute_sum(&[], &shape).expect("harness empty sum");
+    assert_eq!(bits(&got), bits(&want));
+    assert_eq!(want, vec![0.0]);
+
+    // max of empty rejects on both doors.
+    let err = empty.max().expect_err("empty max rejects");
+    assert!(
+        matches!(
+            err,
+            borsalino_tensor::error::TensorError::EmptyReduction { .. }
+        ),
+        "{err:?}"
+    );
+
+    // matmul with K=0: all-zero output == harness's dispatched result
+    // (the empty contraction accumulates to 0.0 per output element).
+    let l =
+        GpuTensor::from_host(&ctx, &[], &Shape::new(&[3, 0]).expect("fixture")).expect("upload");
+    let r =
+        GpuTensor::from_host(&ctx, &[], &Shape::new(&[0, 2]).expect("fixture")).expect("upload");
+    let got = l
+        .matmul(&r.as_ref())
+        .expect("K=0 matmul")
+        .to_host()
+        .expect("rb");
+    let ls = Shape::new(&[3, 0]).expect("fixture");
+    let rs = Shape::new(&[0, 2]).expect("fixture");
+    let want = ctx
+        .execute_matmul(&[], &[], &[&ls, &rs])
+        .expect("harness K=0");
+    assert_eq!(bits(&got), bits(&want));
+    assert_eq!(want, vec![0.0; 6]);
+
+    // rowwise_l2_norm on [2, 0]: two zero rows == harness result.
+    let t =
+        GpuTensor::from_host(&ctx, &[], &Shape::new(&[2, 0]).expect("fixture")).expect("upload");
+    let got = t
+        .rowwise_l2_norm()
+        .expect("[2,0] norm")
+        .to_host()
+        .expect("rb");
+    let s = Shape::new(&[2, 0]).expect("fixture");
+    let want = ctx.execute_rowwise_l2_norm(&[], &s).expect("harness [2,0]");
+    assert_eq!(bits(&got), bits(&want));
+}
+
+// ── WeightStore ───────────────────────────────────────────────────────
+
+fn manifest_fixture() -> (borsalino_tensor::manifest::TensorManifest, Vec<u8>) {
+    use borsalino_tensor::manifest::{
+        DeterminismPolicy, ManifestDtype, ManifestEntry, ManifestLayout, TensorManifest,
+    };
+    // Two f32 weights, offsets 16-ALIGNED (the 5080's Vulkan storage
+    // offset limit — entries at 4-aligned-only offsets would reject).
+    let a: Vec<f32> = (0..8).map(|i| i as f32 * 0.5).collect(); // [2,4], 32 bytes
+    let b: Vec<f32> = (0..6).map(|i| -(i as f32) * 0.25).collect(); // [6], 24 bytes
+    let mut data = vec![0u8; 32 + 24];
+    data[0..32].copy_from_slice(borsalino::bytemuck::cast_slice(&a));
+    data[32..56].copy_from_slice(borsalino::bytemuck::cast_slice(&b));
+    let manifest = TensorManifest {
+        entries: vec![
+            ManifestEntry {
+                name: "l0.weight".to_string(),
+                shape: vec![2, 4],
+                byte_offset: 0,
+                byte_len: 32,
+            },
+            ManifestEntry {
+                name: "l1.bias".to_string(),
+                shape: vec![6],
+                byte_offset: 32,
+                byte_len: 24,
+            },
+        ],
+        dtype: ManifestDtype::F32,
+        layout: ManifestLayout::RowMajorContiguous,
+        determinism: DeterminismPolicy::pinned(),
+    };
+    (manifest, data)
+}
+
+#[test]
+#[serial_test::serial]
+fn weight_store_device_binds_and_executes() {
+    let Some(backend) = gpu() else { return };
+    let ctx = TensorGpu::new(backend).into_shared();
+    let (manifest, data) = manifest_fixture();
+    let store = WeightStore::device(&ctx, &manifest, &data).expect("store");
+
+    // The weight views execute against a host-built operand and match
+    // the CPU reference fed the same span.
+    // [3,2] x [2,4] -> [3,4]: the weight entry binds as the RHS.
+    let lhs: Vec<f32> = vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
+    let l =
+        GpuTensor::from_host(&ctx, &lhs, &Shape::new(&[3, 2]).expect("fixture")).expect("upload");
+    let w = store.get("l0.weight").expect("entry");
+    let got = l.matmul(&w).expect("weight matmul").to_host().expect("rb");
+
+    let w_host: Vec<f32> = borsalino::bytemuck::cast_slice(&data[0..32]).to_vec();
+    let mut want = vec![0.0f32; 12];
+    for (i, out) in want.iter_mut().enumerate() {
+        let row = i / 4;
+        let col = i % 4;
+        let mut acc = 0.0f32;
+        for k in 0..2 {
+            // mul_add(a, b, c) = a*b + c: the term is lhs*w, acc is c.
+            acc = lhs[row * 2 + k].mul_add(w_host[k * 4 + col], acc);
+        }
+        *out = acc;
+    }
+    assert_eq!(bits(&got), bits(&want));
+}
+
+#[test]
+#[serial_test::serial]
+fn weight_store_device_and_pinned_agree_bit_for_bit() {
+    let Some(backend) = gpu() else { return };
+    let ctx = TensorGpu::new(backend).into_shared();
+    let (manifest, data) = manifest_fixture();
+    let device = WeightStore::device(&ctx, &manifest, &data).expect("device store");
+    // `pinned` borrows the host bytes — the store ties their lifetime.
+    let pinned = WeightStore::pinned(&ctx, &manifest, &data).expect("pinned store");
+
+    // Elementwise add against a [6] ones tensor through both stores —
+    // the same op, the same operands, bit-for-bit comparison.
+    let w_host: Vec<f32> = borsalino::bytemuck::cast_slice(&data[32..56]).to_vec();
+    let ones: Vec<f32> = vec![1.0; 6];
+    let o = GpuTensor::from_host(&ctx, &ones, &Shape::new(&[6]).expect("fixture")).expect("upload");
+    let via_device = o
+        .add(&device.get("l1.bias").expect("entry"))
+        .expect("device add")
+        .to_host()
+        .expect("rb");
+    let via_pinned = o
+        .add(&pinned.get("l1.bias").expect("entry"))
+        .expect("pinned add")
+        .to_host()
+        .expect("rb");
+    assert_eq!(
+        bits(&via_device),
+        bits(&via_pinned),
+        "device and pinned stores must agree bit-for-bit"
+    );
+    let want: Vec<f32> = w_host.iter().map(|x| x + 1.0).collect();
+    assert_eq!(bits(&via_device), bits(&want));
+}
+
+#[test]
+#[serial_test::serial]
+fn weight_store_rejects_device_misaligned_entries() {
+    let Some(backend) = gpu() else { return };
+    let ctx = TensorGpu::new(backend).into_shared();
+    let alignment = ctx.backend().storage_offset_alignment();
+    if alignment <= 4 {
+        eprintln!("device alignment is {alignment}: nothing to reject");
+        return;
+    }
+    use borsalino_tensor::manifest::{
+        DeterminismPolicy, ManifestDtype, ManifestEntry, ManifestLayout, TensorManifest,
+    };
+    // Second entry at byte 36: 4-aligned (the f32 contract) but NOT
+    // 16-aligned — the manifest is valid per T0, the STORE rejects.
+    let manifest = TensorManifest {
+        entries: vec![
+            ManifestEntry {
+                name: "a".to_string(),
+                shape: vec![2],
+                byte_offset: 0,
+                byte_len: 8,
+            },
+            ManifestEntry {
+                name: "misaligned".to_string(),
+                shape: vec![1],
+                byte_offset: 36,
+                byte_len: 4,
+            },
+        ],
+        dtype: ManifestDtype::F32,
+        layout: ManifestLayout::RowMajorContiguous,
+        determinism: DeterminismPolicy::pinned(),
+    };
+    let data = vec![0u8; 40];
+    let err = WeightStore::device(&ctx, &manifest, &data).expect_err("misaligned entry");
+    match &err {
+        borsalino_tensor::error::TensorError::UnalignedOffset {
+            name,
+            offset,
+            alignment: a,
+        } => {
+            assert_eq!(name, "misaligned");
+            assert_eq!(*offset, 36);
+            assert_eq!(*a, alignment);
+        }
+        _ => panic!("expected UnalignedOffset, got {err:?}"),
+    }
+}
+
+#[test]
+#[serial_test::serial]
+fn weight_store_rejects_invalid_manifests() {
+    let Some(backend) = gpu() else { return };
+    let ctx = TensorGpu::new(backend).into_shared();
+    use borsalino_tensor::manifest::{
+        DeterminismPolicy, ManifestDtype, ManifestEntry, ManifestLayout, TensorManifest,
+    };
+    // Overlapping spans: two entries cover 0..8.
+    let manifest = TensorManifest {
+        entries: vec![
+            ManifestEntry {
+                name: "a".to_string(),
+                shape: vec![2],
+                byte_offset: 0,
+                byte_len: 8,
+            },
+            ManifestEntry {
+                name: "b".to_string(),
+                shape: vec![2],
+                byte_offset: 4,
+                byte_len: 8,
+            },
+        ],
+        dtype: ManifestDtype::F32,
+        layout: ManifestLayout::RowMajorContiguous,
+        determinism: DeterminismPolicy::pinned(),
+    };
+    let data = vec![0u8; 16];
+    let err = WeightStore::device(&ctx, &manifest, &data).expect_err("overlap");
+    assert!(
+        matches!(
+            err,
+            borsalino_tensor::error::TensorError::OverlappingEntries { .. }
+        ),
+        "{err:?}"
+    );
+}
+
+// ── Determinism ───────────────────────────────────────────────────────
+
+#[test]
+#[serial_test::serial]
+fn typed_chain_is_deterministic() {
+    let Some(backend) = gpu() else { return };
+    let ctx = TensorGpu::new(backend).into_shared();
+    let lhs: Vec<f32> = (0..12).map(|i| (i % 5) as f32 * 0.5).collect();
+    let rhs: Vec<f32> = (0..8).map(|i| (i % 3) as f32 * 0.25).collect();
+    let l =
+        GpuTensor::from_host(&ctx, &lhs, &Shape::new(&[3, 4]).expect("fixture")).expect("upload");
+    let r =
+        GpuTensor::from_host(&ctx, &rhs, &Shape::new(&[4, 2]).expect("fixture")).expect("upload");
+    let run = || {
+        l.matmul(&r.as_ref())
+            .expect("matmul")
+            .relu()
+            .expect("relu")
+            .to_host()
+            .expect("rb")
+    };
+    let first = run();
+    let second = run();
+    assert_eq!(bits(&first), bits(&second));
+}

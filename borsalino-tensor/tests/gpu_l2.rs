@@ -60,7 +60,7 @@ fn gemm_reference(lhs: &[f32], rhs: &[f32], m: usize, k: usize, n: usize) -> Vec
 #[serial_test::serial]
 fn gpu_matmul_matches_independent_oracle() {
     let Some(g) = gpu() else { return };
-    let mut tg = TensorGpu::new(g);
+    let tg = TensorGpu::new(g);
     let (m, k, n) = (37usize, 53, 11);
     let lhs: Vec<f32> = (0..m * k).map(|i| (i % 29) as f32 * 0.25 - 3.5).collect();
     let rhs: Vec<f32> = (0..k * n).map(|i| (i % 31) as f32 * 0.2 - 3.0).collect();
@@ -82,7 +82,7 @@ fn gpu_matmul_matches_independent_oracle() {
 #[serial_test::serial]
 fn gpu_matmul_pins_ascending_k_order() {
     let Some(g) = gpu() else { return };
-    let mut tg = TensorGpu::new(g);
+    let tg = TensorGpu::new(g);
     let lhs = [1.0e8f32, -1.0e8, 1.0];
     let rhs = [1.0f32; 3];
     let ls = Shape::new(&[1, 3]).expect("fixture");
@@ -107,7 +107,7 @@ fn gpu_matmul_pins_ascending_k_order() {
 #[serial_test::serial]
 fn gpu_matmul_zero_k_produces_zeros() {
     let Some(g) = gpu() else { return };
-    let mut tg = TensorGpu::new(g);
+    let tg = TensorGpu::new(g);
     let ls = Shape::new(&[4, 0]).expect("fixture");
     let rs = Shape::new(&[0, 3]).expect("fixture");
     let got = tg.execute_matmul(&[], &[], &[&ls, &rs]).expect("dispatch");
@@ -119,7 +119,7 @@ fn gpu_matmul_zero_k_produces_zeros() {
 #[serial_test::serial]
 fn gpu_matmul_empty_output_is_empty() {
     let Some(g) = gpu() else { return };
-    let mut tg = TensorGpu::new(g);
+    let tg = TensorGpu::new(g);
     let ls = Shape::new(&[0, 5]).expect("fixture");
     let rs = Shape::new(&[5, 7]).expect("fixture");
     let got = tg
@@ -139,7 +139,7 @@ fn gpu_matmul_empty_output_is_empty() {
 #[serial_test::serial]
 fn gpu_matmul_contract_mismatch_rejects() {
     let Some(g) = gpu() else { return };
-    let mut tg = TensorGpu::new(g);
+    let tg = TensorGpu::new(g);
     let ls = Shape::new(&[3, 5]).expect("fixture");
     let rs = Shape::new(&[4, 7]).expect("fixture"); // K 5 vs 4
     match tg.execute_matmul(&lhs_of(3, 5), &rhs_of(4, 7), &[&ls, &rs]) {
@@ -153,7 +153,7 @@ fn gpu_matmul_contract_mismatch_rejects() {
 #[test]
 #[serial_test::serial]
 fn gpu_matmul_entries_reject_malformed_shapes_without_panicking() {
-    let mut tg = TensorGpu::new(ErrBackend);
+    let tg = TensorGpu::new(ErrBackend);
     let rank2 = Shape::new(&[1, 1]).expect("fixture");
     // Missing second shape.
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -187,7 +187,7 @@ fn gpu_matmul_entries_reject_malformed_shapes_without_panicking() {
 #[serial_test::serial]
 fn gpu_batched_matmul_matches_independent_oracle() {
     let Some(g) = gpu() else { return };
-    let mut tg = TensorGpu::new(g);
+    let tg = TensorGpu::new(g);
     let (b, h, s, d, t) = (2usize, 3, 5, 7, 11);
     let lhs: Vec<f32> = (0..b * h * s * d)
         .map(|i| ((i * 7) % 43) as f32 * 0.25 - 5.0)
@@ -217,7 +217,7 @@ fn gpu_batched_matmul_matches_independent_oracle() {
 #[serial_test::serial]
 fn gpu_batched_matmul_empty_dimensions() {
     let Some(g) = gpu() else { return };
-    let mut tg = TensorGpu::new(g);
+    let tg = TensorGpu::new(g);
     // B = 0.
     let ls = Shape::new(&[0, 3, 5, 7]).expect("fixture");
     let rs = Shape::new(&[0, 3, 7, 11]).expect("fixture");
@@ -260,7 +260,7 @@ fn gpu_batched_matmul_empty_dimensions() {
 #[serial_test::serial]
 fn gpu_batched_matmul_batch_mismatch_rejects() {
     let Some(g) = gpu() else { return };
-    let mut tg = TensorGpu::new(g);
+    let tg = TensorGpu::new(g);
     let ls = Shape::new(&[2, 3, 5, 7]).expect("fixture");
     let rs = Shape::new(&[2, 4, 7, 11]).expect("fixture"); // H mismatch
     match tg.execute_batched_matmul(&[], &[], &[&ls, &rs]) {
@@ -274,7 +274,7 @@ fn gpu_batched_matmul_batch_mismatch_rejects() {
 #[serial_test::serial]
 fn gpu_gemm_is_repeat_dispatch_deterministic() {
     let Some(g) = gpu() else { return };
-    let mut tg = TensorGpu::new(g);
+    let tg = TensorGpu::new(g);
     let lhs: Vec<f32> = (0..5 * 7).map(|i| (i % 13) as f32 * 0.5 - 3.0).collect();
     let rhs: Vec<f32> = (0..7 * 3).map(|i| (i % 17) as f32 * 0.25 - 2.0).collect();
     let ls = Shape::new(&[5, 7]).expect("fixture");
@@ -303,12 +303,12 @@ fn gpu_gemm_is_repeat_dispatch_deterministic() {
 #[serial_test::serial]
 fn gpu_gemm_pipelines_cache() {
     let Some(g) = gpu() else { return };
-    let mut tg = TensorGpu::new(g);
+    let tg = TensorGpu::new(g);
     let ls = Shape::new(&[4, 4]).expect("fixture");
     let rs = Shape::new(&[4, 4]).expect("fixture");
     let data = [1.0f32; 16];
     let _ = tg.execute_matmul(&data, &data, &[&ls, &rs]).expect("warm");
-    assert!(tg.pipelines().contains_key("matmul"));
+    assert!(tg.pipeline_names().contains(&"matmul"));
     // Second call reuses the cached pipeline and stays CORRECT — the
     // value assertion matters (r2 P3: a length check alone would pass
     // on zeros): an all-ones 4x4 GEMM yields exactly 4.0 in every
@@ -321,7 +321,7 @@ fn gpu_gemm_pipelines_cache() {
     let _ = tg
         .execute_batched_matmul(&data, &data, &[&bls, &bls])
         .expect("warm");
-    assert!(tg.pipelines().contains_key("batched_matmul"));
+    assert!(tg.pipeline_names().contains(&"batched_matmul"));
 }
 
 /// r1 #75 regressions (CPU-only): overflow-class shapes must reach the
@@ -335,7 +335,7 @@ fn gpu_gemm_pipelines_cache() {
 fn gpu_gemm_overflow_shapes_never_panic() {
     use borsalino_tensor::gpu::GpuKernel;
     use borsalino_tensor::ops::l2::BatchedMatMul;
-    let mut tg = TensorGpu::new(ErrBackend);
+    let tg = TensorGpu::new(ErrBackend);
     let max = u32::MAX;
     let ls = Shape::new(&[max, max, max, 0]).expect("fixture");
     let rs = Shape::new(&[max, max, 0, 0]).expect("fixture");

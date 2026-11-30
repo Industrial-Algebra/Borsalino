@@ -50,10 +50,17 @@
 //! parallelism across output elements add no accumulation, so neither
 //! can change a bit pattern.
 //!
-//! The layer is thin by design: buffer lifetimes are per-call (created,
-//! dispatched, read back), matching the verification harness. Buffer
-//! reuse, manifest-driven zero-copy weight binding, and the Katakuri
-//! checkpoint path land with the consumer-facing execution API (T2b+).
+//! Two doors share this executor and its contract gates (T2d-2):
+//! the **harness door** — the `execute_*` entries with per-call buffer
+//! lifetimes (created, dispatched, read back), which remains the
+//! verification surface — and the **typed door**
+//! ([`typed`](crate::gpu::typed)): `GpuTensor` owns its buffer and
+//! dispatches through [`GpuBackend::dispatch_v`] with operands as
+//! views, so intermediate values flow device-to-device with no host
+//! round-trip. Manifest-driven weight binding is
+//! [`weights`](crate::gpu::weights): one section buffer, per-entry
+//! views. The binding machinery is the substrate's two doors — whole
+//! buffers vs views — not a duplicated contract.
 //!
 //! # Architecture-precision ops — the second GPU equivalence seam
 //!
@@ -105,11 +112,15 @@
 //! consumers moving such weights to GPU execution accept the flush; the
 //! seam is this policy, stated once, here.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
+use std::sync::Arc;
 
-use borsalino::{ComputePipeline, GpuBackend, GpuBuffer};
+use borsalino::{ComputePipeline, GpuBackend, GpuBuffer, GpuBufferView};
 
 pub mod kernels;
+pub mod typed;
+pub mod weights;
 
 use crate::error::TensorError;
 use crate::op::TensorOp;
@@ -129,9 +140,13 @@ pub trait GpuKernel: TensorOp {
 /// A GPU executor for the tensor op set over any Borsalino backend.
 pub struct TensorGpu<B: GpuBackend> {
     backend: B,
-    pipelines: HashMap<&'static str, ComputePipeline>,
-    /// Broadcast variants, keyed by the same op names (T2b).
-    broadcast_pipelines: HashMap<&'static str, ComputePipeline>,
+    /// Compile-once cache behind interior mutability (T2d-2): the
+    /// typed API shares one executor behind an `Arc`, so pipeline
+    /// compilation cannot require `&mut`.
+    pipelines: RefCell<HashMap<&'static str, ComputePipeline>>,
+    /// Broadcast variants, keyed by the same op names (T2b), same
+    /// interior mutability.
+    broadcast_pipelines: RefCell<HashMap<&'static str, ComputePipeline>>,
 }
 
 impl<B: GpuBackend> TensorGpu<B> {
@@ -139,9 +154,17 @@ impl<B: GpuBackend> TensorGpu<B> {
     pub fn new(backend: B) -> Self {
         Self {
             backend,
-            pipelines: HashMap::new(),
-            broadcast_pipelines: HashMap::new(),
+            pipelines: RefCell::new(HashMap::new()),
+            broadcast_pipelines: RefCell::new(HashMap::new()),
         }
+    }
+
+    /// Move this executor into an [`Arc`] — the shared form the typed
+    /// API (T2d-2) builds on: [`GpuTensor`](crate::gpu::typed::GpuTensor)
+    /// owns an `Arc<TensorGpu>` so every tensor it produces can dispatch
+    /// through the same pipeline cache.
+    pub fn into_shared(self) -> Arc<Self> {
+        Arc::new(self)
     }
 
     /// Borrow the underlying backend (for Borsalino-native verification
@@ -150,9 +173,17 @@ impl<B: GpuBackend> TensorGpu<B> {
         &self.backend
     }
 
-    /// The compiled-pipeline cache (test observability).
-    pub fn pipelines(&self) -> &HashMap<&'static str, ComputePipeline> {
-        &self.pipelines
+    /// The compiled-pipeline names (test observability). The cache is
+    /// interior-mutable since T2d-2, so the map itself cannot be
+    /// borrowed out; the names answer the observable question ("was
+    /// this op compiled?").
+    pub fn pipeline_names(&self) -> Vec<&'static str> {
+        self.pipelines.borrow().keys().copied().collect()
+    }
+
+    /// The broadcast-pipeline names (test observability, T2b paths).
+    pub fn broadcast_pipeline_names(&self) -> Vec<&'static str> {
+        self.broadcast_pipelines.borrow().keys().copied().collect()
     }
 
     /// Disjoint field borrows: `backend` is shared, `pipelines` is
@@ -197,7 +228,7 @@ impl<B: GpuBackend> TensorGpu<B> {
     /// slice lengths against shapes, output length against the inferred
     /// shape — before any buffer exists.
     pub fn execute_unary<K: GpuKernel>(
-        &mut self,
+        &self,
         input: &[f32],
         output_len: usize,
         input_shapes: &[&crate::layout::Shape],
@@ -220,8 +251,9 @@ impl<B: GpuBackend> TensorGpu<B> {
         require_f32_ports::<K>()?;
         let out_shape = gate::<K>(input_shapes, &[input.len()], output_len)?;
         require_elementwise::<K>(input_shapes, &out_shape)?;
-        Self::ensure_pipeline::<K>(&self.backend, &mut self.pipelines)?;
-        let pipeline = self.pipelines.get(K::NAME).expect("just ensured");
+        Self::ensure_pipeline::<K>(&self.backend, &mut self.pipelines.borrow_mut())?;
+        let cache = self.pipelines.borrow();
+        let pipeline = cache.get(K::NAME).expect("just ensured");
         let in_buf = self
             .backend
             .create_buffer(input)
@@ -260,7 +292,7 @@ impl<B: GpuBackend> TensorGpu<B> {
     /// Execute a binary op over flat f32 operands (same-shape class):
     /// binds lhs, rhs, then the output buffer.
     pub fn execute_binary<K: GpuKernel + BroadcastKernel>(
-        &mut self,
+        &self,
         lhs: &[f32],
         rhs: &[f32],
         output_len: usize,
@@ -294,14 +326,13 @@ impl<B: GpuBackend> TensorGpu<B> {
                 ),
             });
         }
-        let (pipeline, params) = if broadcast {
-            Self::ensure_broadcast_pipeline::<K>(&self.backend, &mut self.broadcast_pipelines)?;
-            let pipeline = self.broadcast_pipelines.get(K::NAME).expect("just ensured");
-            (pipeline, broadcast_params(input_shapes, &out_shape)?)
+        // Params first (pipeline references cannot escape a RefCell
+        // borrow guard, so ensure + dispatch run inside per-branch
+        // scopes below).
+        let params = if broadcast {
+            broadcast_params(input_shapes, &out_shape)?
         } else {
-            Self::ensure_pipeline::<K>(&self.backend, &mut self.pipelines)?;
-            let pipeline = self.pipelines.get(K::NAME).expect("just ensured");
-            (pipeline, K::params(input_shapes)?)
+            K::params(input_shapes)?
         };
         let lhs_buf = self
             .backend
@@ -328,14 +359,105 @@ impl<B: GpuBackend> TensorGpu<B> {
         if let Some(pb) = params_buf.as_ref() {
             buffers.push(pb);
         }
-        self.backend
-            .dispatch(pipeline, &buffers, workgroup_count(output_len))
-            .map_err(|e| gpu_err::<K>(e))?;
+        if broadcast {
+            Self::ensure_broadcast_pipeline::<K>(
+                &self.backend,
+                &mut self.broadcast_pipelines.borrow_mut(),
+            )?;
+            let cache = self.broadcast_pipelines.borrow();
+            let pipeline = cache.get(K::NAME).expect("just ensured");
+            self.backend
+                .dispatch(pipeline, &buffers, workgroup_count(output_len))
+                .map_err(|e| gpu_err::<K>(e))?;
+        } else {
+            Self::ensure_pipeline::<K>(&self.backend, &mut self.pipelines.borrow_mut())?;
+            let cache = self.pipelines.borrow();
+            let pipeline = cache.get(K::NAME).expect("just ensured");
+            self.backend
+                .dispatch(pipeline, &buffers, workgroup_count(output_len))
+                .map_err(|e| gpu_err::<K>(e))?;
+        }
         let result: Vec<f32> = self
             .backend
             .read_buffer(&out_buf)
             .map_err(|e| gpu_err::<K>(e))?;
         Ok(result)
+    }
+
+    /// The typed door's dispatch core (T2d-2): NONEMPTY operand views
+    /// in port order, a freshly allocated whole output buffer, the
+    /// op-params buffer trailing — bound through
+    /// [`GpuBackend::dispatch_v_ex`]. Returns the output buffer
+    /// (unread); the caller wraps or reads it. Empty-operand contracts
+    /// are settled by the callers before this runs (zero-length
+    /// bindings are invalid).
+    pub(super) fn dispatch_typed<K: GpuKernel>(
+        &self,
+        operand_views: &[GpuBufferView<'_>],
+        output_len: usize,
+        params: &[u32],
+        workgroups: (u32, u32, u32),
+        threads_per_group: (u32, u32, u32),
+    ) -> Result<GpuBuffer, TensorError> {
+        let out_buf = self
+            .backend
+            .create_buffer_uninit::<f32>(output_len)
+            .map_err(gpu_err::<K>)?;
+        let params_buf = if params.is_empty() {
+            None
+        } else {
+            Some(self.backend.create_buffer(params).map_err(gpu_err::<K>)?)
+        };
+        let mut views: Vec<GpuBufferView<'_>> = Vec::with_capacity(operand_views.len() + 2);
+        views.extend_from_slice(operand_views);
+        views.push(out_buf.whole_view().map_err(gpu_err::<K>)?);
+        if let Some(pb) = params_buf.as_ref() {
+            views.push(pb.whole_view().map_err(gpu_err::<K>)?);
+        }
+        Self::ensure_pipeline::<K>(&self.backend, &mut self.pipelines.borrow_mut())?;
+        let cache = self.pipelines.borrow();
+        let pipeline = cache.get(K::NAME).expect("just ensured");
+        self.backend
+            .dispatch_v_ex(pipeline, &views, workgroups, threads_per_group)
+            .map_err(gpu_err::<K>)?;
+        Ok(out_buf)
+    }
+
+    /// The broadcast form of [`Self::dispatch_typed`] (equal shapes
+    /// take the elementwise core; this one binds the broadcast kernel
+    /// and its stride params). 256-thread workgroups, as the harness
+    /// broadcast path uses.
+    pub(super) fn dispatch_typed_broadcast<K: BroadcastKernel>(
+        &self,
+        operand_views: &[GpuBufferView<'_>],
+        output_len: usize,
+        params: &[u32],
+    ) -> Result<GpuBuffer, TensorError> {
+        let out_buf = self
+            .backend
+            .create_buffer_uninit::<f32>(output_len)
+            .map_err(gpu_err::<K>)?;
+        let params_buf = if params.is_empty() {
+            None
+        } else {
+            Some(self.backend.create_buffer(params).map_err(gpu_err::<K>)?)
+        };
+        let mut views: Vec<GpuBufferView<'_>> = Vec::with_capacity(operand_views.len() + 2);
+        views.extend_from_slice(operand_views);
+        views.push(out_buf.whole_view().map_err(gpu_err::<K>)?);
+        if let Some(pb) = params_buf.as_ref() {
+            views.push(pb.whole_view().map_err(gpu_err::<K>)?);
+        }
+        Self::ensure_broadcast_pipeline::<K>(
+            &self.backend,
+            &mut self.broadcast_pipelines.borrow_mut(),
+        )?;
+        let cache = self.broadcast_pipelines.borrow();
+        let pipeline = cache.get(K::NAME).expect("just ensured");
+        self.backend
+            .dispatch_v_ex(pipeline, &views, workgroup_count(output_len), (256, 1, 1))
+            .map_err(gpu_err::<K>)?;
+        Ok(out_buf)
     }
 }
 
@@ -556,7 +678,7 @@ impl<B: GpuBackend> TensorGpu<B> {
     /// lacked executor integration; the kernel clamp is the last line,
     /// not the contract).
     pub fn execute_gather(
-        &mut self,
+        &self,
         table: &[f32],
         indices: &[u32],
         output_len: usize,
@@ -575,8 +697,9 @@ impl<B: GpuBackend> TensorGpu<B> {
                 });
             }
         }
-        Self::ensure_pipeline::<Gather>(&self.backend, &mut self.pipelines)?;
-        let pipeline = self.pipelines.get(Gather::NAME).expect("just ensured");
+        Self::ensure_pipeline::<Gather>(&self.backend, &mut self.pipelines.borrow_mut())?;
+        let cache = self.pipelines.borrow();
+        let pipeline = cache.get(Gather::NAME).expect("just ensured");
         let table_buf = self
             .backend
             .create_buffer(table)
@@ -604,14 +727,14 @@ impl<B: GpuBackend> TensorGpu<B> {
     /// one sequential left-to-right accumulation — the CPU reference's
     /// exact parenthesization (an empty input sums to `0.0`, matching
     /// the CPU loop).
-    pub fn execute_sum(&mut self, input: &[f32], shape: &Shape) -> Result<Vec<f32>, TensorError> {
+    pub fn execute_sum(&self, input: &[f32], shape: &Shape) -> Result<Vec<f32>, TensorError> {
         self.full_reduction::<crate::ops::l1::Sum>(input, &[shape])
     }
 
     /// Execute `max` (T2b): full reduction to a scalar, strictly-`>`
     /// with earliest-wins ties. An EMPTY input rejects with
     /// [`TensorError::EmptyReduction`] before dispatch — the CPU gate.
-    pub fn execute_max(&mut self, input: &[f32], shape: &Shape) -> Result<Vec<f32>, TensorError> {
+    pub fn execute_max(&self, input: &[f32], shape: &Shape) -> Result<Vec<f32>, TensorError> {
         if input.is_empty() {
             return Err(TensorError::EmptyReduction {
                 op: crate::ops::l1::Max::NAME,
@@ -623,14 +746,15 @@ impl<B: GpuBackend> TensorGpu<B> {
     /// Shared full-reduction dispatch: gate, one-invocation dispatch,
     /// scalar readback.
     fn full_reduction<K: GpuKernel>(
-        &mut self,
+        &self,
         input: &[f32],
         input_shapes: &[&Shape],
     ) -> Result<Vec<f32>, TensorError> {
         require_f32_ports::<K>()?;
         gate::<K>(input_shapes, &[input.len()], 1)?;
-        Self::ensure_pipeline::<K>(&self.backend, &mut self.pipelines)?;
-        let pipeline = self.pipelines.get(K::NAME).expect("just ensured");
+        Self::ensure_pipeline::<K>(&self.backend, &mut self.pipelines.borrow_mut())?;
+        let cache = self.pipelines.borrow();
+        let pipeline = cache.get(K::NAME).expect("just ensured");
         let in_buf = self.backend.create_buffer(input).map_err(gpu_err::<K>)?;
         let out_buf = self
             .backend
@@ -650,7 +774,7 @@ impl<B: GpuBackend> TensorGpu<B> {
     /// per row, sequential accumulation within the row. A zero-row input
     /// (`[0, C]`) writes nothing — empty result, no dispatch.
     pub fn execute_rowwise_l2_norm(
-        &mut self,
+        &self,
         input: &[f32],
         shape: &Shape,
     ) -> Result<Vec<f32>, TensorError> {
@@ -673,8 +797,9 @@ impl<B: GpuBackend> TensorGpu<B> {
         let params = K::params(&[shape])?;
         let params_buf = self.backend.create_buffer(&params).map_err(gpu_err::<K>)?;
         let out_len = usize::try_from(out_shape.element_count()).expect("gate caps at u32::MAX");
-        Self::ensure_pipeline::<K>(&self.backend, &mut self.pipelines)?;
-        let pipeline = self.pipelines.get(K::NAME).expect("just ensured");
+        Self::ensure_pipeline::<K>(&self.backend, &mut self.pipelines.borrow_mut())?;
+        let cache = self.pipelines.borrow();
+        let pipeline = cache.get(K::NAME).expect("just ensured");
         let in_buf = self.backend.create_buffer(input).map_err(gpu_err::<K>)?;
         let out_buf = self
             .backend
@@ -693,7 +818,7 @@ impl<B: GpuBackend> TensorGpu<B> {
     /// strictly left-to-right over the token axis. A zero-width output
     /// writes nothing — empty result, no dispatch (the CPU gate).
     pub fn execute_masked_mean(
-        &mut self,
+        &self,
         values: &[f32],
         mask: &[f32],
         input_shapes: &[&Shape],
@@ -733,8 +858,9 @@ impl<B: GpuBackend> TensorGpu<B> {
         let params = K::params(input_shapes)?;
         let params_buf = self.backend.create_buffer(&params).map_err(gpu_err::<K>)?;
         let out_len = usize::try_from(out_shape.element_count()).expect("gate caps at u32::MAX");
-        Self::ensure_pipeline::<K>(&self.backend, &mut self.pipelines)?;
-        let pipeline = self.pipelines.get(K::NAME).expect("just ensured");
+        Self::ensure_pipeline::<K>(&self.backend, &mut self.pipelines.borrow_mut())?;
+        let cache = self.pipelines.borrow();
+        let pipeline = cache.get(K::NAME).expect("just ensured");
         let values_buf = self.backend.create_buffer(values).map_err(gpu_err::<K>)?;
         let mask_buf = self.backend.create_buffer(mask).map_err(gpu_err::<K>)?;
         let out_buf = self
@@ -756,7 +882,7 @@ impl<B: GpuBackend> TensorGpu<B> {
     /// `K` zero produces an all-zero output (an empty contraction
     /// accumulates to `0.0`, matching the CPU loop).
     pub fn execute_matmul(
-        &mut self,
+        &self,
         lhs: &[f32],
         rhs: &[f32],
         input_shapes: &[&Shape],
@@ -800,7 +926,7 @@ impl<B: GpuBackend> TensorGpu<B> {
     /// ascending, one `fma` request per term. Empty `B`, `H`, `S` or
     /// `T` writes nothing; zero `D` produces all zeros.
     pub fn execute_batched_matmul(
-        &mut self,
+        &self,
         lhs: &[f32],
         rhs: &[f32],
         input_shapes: &[&Shape],
@@ -840,7 +966,7 @@ impl<B: GpuBackend> TensorGpu<B> {
     /// Shared GEMM dispatch: params buffer, one dispatch over the flat
     /// output count, readback.
     fn gemm_dispatch<K: GpuKernel>(
-        &mut self,
+        &self,
         lhs: &[f32],
         rhs: &[f32],
         input_shapes: &[&Shape],
@@ -850,8 +976,9 @@ impl<B: GpuBackend> TensorGpu<B> {
         let params = K::params(input_shapes)?;
         let params_buf = self.backend.create_buffer(&params).map_err(gpu_err::<K>)?;
         let out_len = usize::try_from(out_shape.element_count()).expect("gate caps at u32::MAX");
-        Self::ensure_pipeline::<K>(&self.backend, &mut self.pipelines)?;
-        let pipeline = self.pipelines.get(K::NAME).expect("just ensured");
+        Self::ensure_pipeline::<K>(&self.backend, &mut self.pipelines.borrow_mut())?;
+        let cache = self.pipelines.borrow();
+        let pipeline = cache.get(K::NAME).expect("just ensured");
         let lhs_buf = self.backend.create_buffer(lhs).map_err(gpu_err::<K>)?;
         let rhs_buf = self.backend.create_buffer(rhs).map_err(gpu_err::<K>)?;
         let out_buf = self

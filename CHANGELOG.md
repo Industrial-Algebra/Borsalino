@@ -4,6 +4,15 @@ All notable changes to Borsalino are documented in this file.
 
 ## [Unreleased]
 
+### Added — `GpuBackend::storage_offset_alignment` (additive, T2d-2)
+
+- The backend's storage-buffer offset alignment floor as a trait
+  method (default 4 — the conservative documented floor; Vulkan
+  overrides with the device's `minStorageBufferOffsetAlignment`).
+  Backends enforce it at view dispatch; consumers that pack section
+  layouts for zero-copy binding (borsalino-tensor's `WeightStore`)
+  read it to pre-check at build.
+
 ### Fixed — T2d-1 review round 1
 
 - Metal view dispatch bound the view's byte **length** as the

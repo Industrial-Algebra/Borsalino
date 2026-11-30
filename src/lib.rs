@@ -661,6 +661,19 @@ pub trait GpuBackend: Sized {
         self.dispatch_v_ex(pipeline, views, workgroups, (256, 1, 1))
     }
 
+    /// The backend's storage-buffer offset alignment floor, in bytes.
+    ///
+    /// View offsets passed to [`dispatch_v`](GpuBackend::dispatch_v)
+    /// must be a multiple of this. The default is 4 — the conservative
+    /// floor for storage-buffer offsets; backends with a device limit
+    /// (Vulkan's `minStorageBufferOffsetAlignment`, e.g. 16 on many
+    /// NVIDIA devices) or a stricter documented floor should override.
+    /// Backends enforce it at dispatch; consumers that pack section
+    /// layouts for zero-copy binding read it here to pre-check.
+    fn storage_offset_alignment(&self) -> u64 {
+        4
+    }
+
     /// Dispatch with buffer views and an explicit threadgroup size.
     ///
     /// Like [`dispatch_v`](GpuBackend::dispatch_v), but each workgroup
