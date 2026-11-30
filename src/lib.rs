@@ -345,14 +345,21 @@ impl GpuBuffer {
         }
         let remaining = self.len - offset_elements;
         if len_elements > remaining {
+            // No endpoint arithmetic here: `offset + len` can overflow
+            // `usize` (r1 P3-class trap: the error path itself must not
+            // panic — `view(1, usize::MAX)`), and the two values are
+            // each printed safely.
             return Err(GpuError::InvalidBinding {
                 message: format!(
-                    "view span ({offset_elements}..{end}) exceeds the {}-element buffer",
-                    self.len,
-                    end = offset_elements + len_elements
+                    "view of {len_elements} elements at offset {offset_elements} exceeds the {remaining}-element remainder of a {}-element buffer",
+                    self.len
                 ),
             });
         }
+        // The byte conversion cannot overflow: the span was validated
+        // against `self.len`, and a real allocation of `len *
+        // element_size` bytes exists by construction — the products are
+        // bounded by that.
         let offset_bytes = (offset_elements * self.element_size) as u64;
         let len_bytes = (len_elements * self.element_size) as u64;
         Ok(GpuBufferView {
@@ -983,6 +990,52 @@ pub fn init() -> Result<NoBackendStub> {
 mod tests {
     use super::*;
     use crate::epoch::GpuEpochTracker;
+
+    /// A bare `GpuBuffer` for view-constructor tests — no backend needed:
+    /// `view` is pure span arithmetic over `(len, element_size)`. The
+    /// no-op drop fn makes dropping the null-raw handle safe.
+    fn fake_buffer(elements: usize, element_size: usize) -> GpuBuffer {
+        GpuBuffer {
+            raw: std::ptr::null_mut(),
+            len: elements,
+            element_size,
+            drop_fn: |_| {},
+            contents_fn: |_| std::ptr::null(),
+        }
+    }
+
+    /// r1 P1 regression: `view(1, usize::MAX)` must return an
+    /// `InvalidBinding` error, not panic computing the error message
+    /// (`offset + len` overflowed `usize` inside the `format!`).
+    #[test]
+    fn view_span_error_never_panics_on_huge_len() {
+        let buf = fake_buffer(8, 4);
+        // offset within, len saturating usize: the span check must
+        // reject without endpoint arithmetic.
+        let r = buf.view(1, usize::MAX);
+        assert!(matches!(r, Err(GpuError::InvalidBinding { .. })), "{r:?}");
+    }
+
+    /// The zero-length and past-the-end rejections (backend-free).
+    #[test]
+    fn view_constructor_rejects_empty_and_past_end() {
+        let buf = fake_buffer(8, 4);
+        assert!(matches!(
+            buf.view(0, 0),
+            Err(GpuError::InvalidBinding { .. })
+        ));
+        assert!(matches!(
+            buf.view(8, 1),
+            Err(GpuError::InvalidBinding { .. })
+        ));
+        assert!(matches!(
+            buf.view(9, 1),
+            Err(GpuError::InvalidBinding { .. })
+        ));
+        // The maximal VALID view is fine.
+        assert!(buf.view(0, 8).is_ok());
+        assert!(buf.view(7, 1).is_ok());
+    }
 
     #[test]
     fn dispatch_config_verify_pass() {

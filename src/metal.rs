@@ -420,7 +420,7 @@ unsafe fn bind_buffer_sizes(
     dev: *mut std::ffi::c_void,
     encoder: *mut std::ffi::c_void,
     pipeline_raw: *mut std::ffi::c_void,
-    bindings: &[(*mut std::ffi::c_void, u64)],
+    byte_lens: &[u64],
 ) -> std::result::Result<Option<*mut std::ffi::c_void>, GpuError> {
     const SIZES_SLOT: u64 = 30;
 
@@ -443,9 +443,9 @@ unsafe fn bind_buffer_sizes(
     let sizes: Vec<u32> = layout
         .iter()
         .map(|&binding| {
-            bindings
+            byte_lens
                 .get(binding as usize)
-                .map(|&(_, byte_len)| byte_len as u32)
+                .map(|&byte_len| byte_len as u32)
                 .unwrap_or(0)
         })
         .collect();
@@ -769,14 +769,14 @@ impl GpuBackend for MetalBackend {
                 msg_send![obj(encoder), setComputePipelineState: mtl_pipeline(pipeline.raw)];
 
             // Bind user buffers
-            let bindings: Vec<(*mut std::ffi::c_void, u64)> = buffers
+            let byte_lens: Vec<u64> = buffers
                 .iter()
-                .map(|g| (self.buffer_handle(g), (g.len * g.element_size) as u64))
+                .map(|g| (g.len * g.element_size) as u64)
                 .collect();
-            for (i, (handle, _)) in bindings.iter().enumerate() {
+            for (i, buf) in buffers.iter().enumerate() {
                 let _: () = msg_send![
                     obj(encoder),
-                    setBuffer: *handle
+                    setBuffer: self.buffer_handle(buf)
                     offset: 0u64
                     atIndex: i as u64
                 ];
@@ -786,7 +786,7 @@ impl GpuBackend for MetalBackend {
             // Ok(None) = kernel has no sizes constant; only allocation
             // failure is an error here.
             let sizes_buf =
-                bind_buffer_sizes(self.z.raw_device(), encoder, pipeline.raw, &bindings)?;
+                bind_buffer_sizes(self.z.raw_device(), encoder, pipeline.raw, &byte_lens)?;
 
             // Dispatch
             let _: () = msg_send![
@@ -847,14 +847,14 @@ impl GpuBackend for MetalBackend {
             let _: () =
                 msg_send![obj(encoder), setComputePipelineState: mtl_pipeline(pipeline.raw)];
 
-            let bindings: Vec<(*mut std::ffi::c_void, u64)> = buffers
+            let byte_lens: Vec<u64> = buffers
                 .iter()
-                .map(|g| (self.buffer_handle(g), (g.len * g.element_size) as u64))
+                .map(|g| (g.len * g.element_size) as u64)
                 .collect();
-            for (i, (handle, _)) in bindings.iter().enumerate() {
+            for (i, buf) in buffers.iter().enumerate() {
                 let _: () = msg_send![
                     obj(encoder),
-                    setBuffer: *handle
+                    setBuffer: self.buffer_handle(buf)
                     offset: 0u64
                     atIndex: i as u64
                 ];
@@ -864,7 +864,7 @@ impl GpuBackend for MetalBackend {
             // Ok(None) = kernel has no sizes constant; only allocation
             // failure is an error here.
             let sizes_buf =
-                bind_buffer_sizes(self.z.raw_device(), encoder, pipeline.raw, &bindings)?;
+                bind_buffer_sizes(self.z.raw_device(), encoder, pipeline.raw, &byte_lens)?;
 
             let _: () = msg_send![
                 obj(encoder),
@@ -918,10 +918,24 @@ impl GpuBackend for MetalBackend {
         // into its PARENT buffer at the view's byte offset, and the
         // naga buffer-sizes constant reports the VIEW's byte length (the
         // shader-visible runtime-array length). Metal takes the offset
-        // directly on `setBuffer`; its documented floor for storage
-        // buffers is 4 bytes, which element-aligned views satisfy by
-        // construction (there is no queryable device limit to check —
-        // unlike Vulkan's `minStorageBufferOffsetAlignment`).
+        // directly on `setBuffer`.
+        //
+        // Alignment gate (before any GPU work): Metal's documented floor
+        // for storage-buffer binding offsets is 4 bytes. Unlike Vulkan
+        // there is no queryable device limit, so the check is the
+        // conservative documented floor — and it is NOT implied by
+        // element alignment alone: a `u8` buffer mints 1-byte-aligned
+        // view offsets, which this rejects (r1 P1).
+        for (i, view) in views.iter().enumerate() {
+            if view.offset_bytes() % 4 != 0 {
+                return Err(GpuError::InvalidBinding {
+                    message: format!(
+                        "view binding {i}: offset {} bytes violates Metal's 4-byte storage-buffer offset alignment floor",
+                        view.offset_bytes()
+                    ),
+                });
+            }
+        }
         objc::rc::autoreleasepool(|| unsafe {
             let cmd: *mut c_void = msg_send![obj(self.z.command_queue()), commandBuffer];
             if cmd.is_null() {
@@ -942,16 +956,15 @@ impl GpuBackend for MetalBackend {
             let _: () =
                 msg_send![obj(encoder), setComputePipelineState: mtl_pipeline(pipeline.raw)];
 
-            // Bind user buffers at view offsets
-            let bindings: Vec<(*mut std::ffi::c_void, u64)> = views
-                .iter()
-                .map(|v| (self.buffer_handle(v.buffer()), v.len_bytes()))
-                .collect();
-            for (i, (handle, offset)) in bindings.iter().enumerate() {
+            // Bind user buffers at VIEW OFFSETS. The offset and the
+            // length are SEPARATE values — the first form of this loop
+            // bound the view's byte LENGTH as the offset (r1 P1).
+            let byte_lens: Vec<u64> = views.iter().map(|v| v.len_bytes()).collect();
+            for (i, view) in views.iter().enumerate() {
                 let _: () = msg_send![
                     obj(encoder),
-                    setBuffer: *handle
-                    offset: *offset
+                    setBuffer: self.buffer_handle(view.buffer())
+                    offset: view.offset_bytes()
                     atIndex: i as u64
                 ];
             }
@@ -959,7 +972,7 @@ impl GpuBackend for MetalBackend {
             // Bind the naga buffer-sizes constant (arrayLength support),
             // with each binding reporting the VIEW's byte length.
             let sizes_buf =
-                bind_buffer_sizes(self.z.raw_device(), encoder, pipeline.raw, &bindings)?;
+                bind_buffer_sizes(self.z.raw_device(), encoder, pipeline.raw, &byte_lens)?;
 
             // Dispatch
             let _: () = msg_send![
@@ -1075,15 +1088,15 @@ impl GpuBackend for MetalBackend {
                 ];
 
                 // Bind buffers
-                let bindings: Vec<(*mut std::ffi::c_void, u64)> = spec
+                let byte_lens: Vec<u64> = spec
                     .buffers
                     .iter()
-                    .map(|g| (self.buffer_handle(g), (g.len * g.element_size) as u64))
+                    .map(|g| (g.len * g.element_size) as u64)
                     .collect();
-                for (i, (handle, _)) in bindings.iter().enumerate() {
+                for (i, buf) in spec.buffers.iter().enumerate() {
                     let _: () = msg_send![
                         obj(encoder),
-                        setBuffer: *handle
+                        setBuffer: self.buffer_handle(buf)
                         offset: 0u64
                         atIndex: i as u64
                     ];
@@ -1100,7 +1113,7 @@ impl GpuBackend for MetalBackend {
                     self.z.raw_device(),
                     encoder,
                     spec.pipeline.raw,
-                    &bindings,
+                    &byte_lens,
                 ) {
                     Ok(sb) => sb,
                     Err(e) => {

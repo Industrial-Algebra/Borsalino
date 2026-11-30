@@ -1747,6 +1747,38 @@ fn main() { dst[0] = f32(arrayLength(&src)); }
         );
     }
 
+    /// A `u8` buffer mints 1-byte-aligned view offsets — element
+    /// alignment is NOT device alignment. The Vulkan gate must reject
+    /// them (the same class of defect r1 found on the Metal path, pinned
+    /// here on the backend that can actually run).
+    #[test]
+    #[serial_test::serial]
+    fn view_u8_offset_alignment_rejects() {
+        let Some(backend) = view_backend() else {
+            return;
+        };
+        let pipeline = backend.compile("main", VIEW_COPY_KERNEL).unwrap();
+        if backend.storage_offset_alignment() <= 1 {
+            eprintln!("device limit is 1 byte: nothing to reject");
+            return;
+        }
+        // f32 output for the kernel's second binding.
+        let src = backend.create_buffer(&[0u8; 64]).unwrap();
+        let dst = backend.create_buffer_uninit::<f32>(1).unwrap();
+        let misaligned = src.view(1, 4).unwrap(); // 1 byte, 4 bytes long
+        let views = [misaligned, dst.whole_view().unwrap()];
+        let err = backend
+            .dispatch_v(&pipeline, &views, (1, 1, 1))
+            .expect_err("1-byte-aligned u8 view offset must reject");
+        let GpuError::InvalidBinding { message } = &err else {
+            panic!("expected InvalidBinding, got {err:?}");
+        };
+        assert!(
+            message.contains("alignment"),
+            "error must name the alignment limit, got: {message}"
+        );
+    }
+
     /// `init()` builds on a substrate device; the returned backend hands
     /// that same device back via `into_zunesha` (still usable after the
     /// backend's plumbing is torn down).

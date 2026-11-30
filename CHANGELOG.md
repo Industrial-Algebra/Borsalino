@@ -4,6 +4,26 @@ All notable changes to Borsalino are documented in this file.
 
 ## [Unreleased]
 
+### Fixed — T2d-1 review round 1
+
+- Metal view dispatch bound the view's byte **length** as the
+  `setBuffer` **offset** (r1 P1): `view(4, 8)` encoded a 32-byte offset
+  instead of 16. Offset and length are now separate values at the
+  binding loop; `bind_buffer_sizes` takes plain byte lengths (its only
+  use of the former pairs).
+- Metal now rejects view offsets below the 4-byte storage-buffer
+  alignment floor before any GPU work (r1 P1): element alignment does
+  NOT imply device alignment — a `u8` buffer mints 1-byte-aligned
+  offsets. There is no queryable Metal limit, so the gate is the
+  conservative documented floor (compile-verified; runtime with
+  hardware).
+- `GpuBuffer::view(1, usize::MAX)` panicked computing the error
+  message — `offset + len` overflowed `usize` inside `format!` (r1
+  P1). The span message now prints the values it has without endpoint
+  arithmetic; pinned by a backend-free regression.
+- Regression: a `u8`-buffer view at a 1-byte offset rejects on the
+  Vulkan path too (pinned on the 5080).
+
 ### Added — `GpuBufferView`: byte-ranged view bindings (T2d-1, substrate)
 
 - `GpuBuffer::view(offset_elements, len_elements)` and
