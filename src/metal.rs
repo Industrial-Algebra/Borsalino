@@ -43,7 +43,9 @@ use objc::runtime::Object;
 use objc::{class, msg_send, sel, sel_impl};
 use zunesha::Device as _;
 
-use crate::{ComputePipeline, GpuBackend, GpuBuffer, GpuError, MemoryStrategy, Pulse, Result};
+use crate::{
+    ComputePipeline, GpuBackend, GpuBuffer, GpuBufferView, GpuError, MemoryStrategy, Pulse, Result,
+};
 
 /// Map Borsalino's strategy onto the substrate's (identical shapes —
 /// the strategy vocabulary is shared across backends).
@@ -418,7 +420,7 @@ unsafe fn bind_buffer_sizes(
     dev: *mut std::ffi::c_void,
     encoder: *mut std::ffi::c_void,
     pipeline_raw: *mut std::ffi::c_void,
-    buffers: &[&GpuBuffer],
+    bindings: &[(*mut std::ffi::c_void, u64)],
 ) -> std::result::Result<Option<*mut std::ffi::c_void>, GpuError> {
     const SIZES_SLOT: u64 = 30;
 
@@ -433,13 +435,17 @@ unsafe fn bind_buffer_sizes(
     }
 
     // One byte size per layout entry, in declaration order. Unbound
-    // bindings contribute 0 (the kernel cannot validly use them).
+    // bindings contribute 0 (the kernel cannot validly use them). Each
+    // entry is the VIEW's byte length — Metal bindings carry no range,
+    // so naga's `_mslBufferSizes` constant is the only thing that tells
+    // the shader the runtime-array length; a view must report its own
+    // span, not the parent buffer's.
     let sizes: Vec<u32> = layout
         .iter()
         .map(|&binding| {
-            buffers
+            bindings
                 .get(binding as usize)
-                .map(|g| (g.len * g.element_size) as u32)
+                .map(|&(_, byte_len)| byte_len as u32)
                 .unwrap_or(0)
         })
         .collect();
@@ -763,10 +769,14 @@ impl GpuBackend for MetalBackend {
                 msg_send![obj(encoder), setComputePipelineState: mtl_pipeline(pipeline.raw)];
 
             // Bind user buffers
-            for (i, buf) in buffers.iter().enumerate() {
+            let bindings: Vec<(*mut std::ffi::c_void, u64)> = buffers
+                .iter()
+                .map(|g| (self.buffer_handle(g), (g.len * g.element_size) as u64))
+                .collect();
+            for (i, (handle, _)) in bindings.iter().enumerate() {
                 let _: () = msg_send![
                     obj(encoder),
-                    setBuffer: self.buffer_handle(buf)
+                    setBuffer: *handle
                     offset: 0u64
                     atIndex: i as u64
                 ];
@@ -775,7 +785,8 @@ impl GpuBackend for MetalBackend {
             // Bind the naga buffer-sizes constant (arrayLength support).
             // Ok(None) = kernel has no sizes constant; only allocation
             // failure is an error here.
-            let sizes_buf = bind_buffer_sizes(self.z.raw_device(), encoder, pipeline.raw, buffers)?;
+            let sizes_buf =
+                bind_buffer_sizes(self.z.raw_device(), encoder, pipeline.raw, &bindings)?;
 
             // Dispatch
             let _: () = msg_send![
@@ -836,10 +847,14 @@ impl GpuBackend for MetalBackend {
             let _: () =
                 msg_send![obj(encoder), setComputePipelineState: mtl_pipeline(pipeline.raw)];
 
-            for (i, buf) in buffers.iter().enumerate() {
+            let bindings: Vec<(*mut std::ffi::c_void, u64)> = buffers
+                .iter()
+                .map(|g| (self.buffer_handle(g), (g.len * g.element_size) as u64))
+                .collect();
+            for (i, (handle, _)) in bindings.iter().enumerate() {
                 let _: () = msg_send![
                     obj(encoder),
-                    setBuffer: self.buffer_handle(buf)
+                    setBuffer: *handle
                     offset: 0u64
                     atIndex: i as u64
                 ];
@@ -848,7 +863,8 @@ impl GpuBackend for MetalBackend {
             // Bind the naga buffer-sizes constant (arrayLength support).
             // Ok(None) = kernel has no sizes constant; only allocation
             // failure is an error here.
-            let sizes_buf = bind_buffer_sizes(self.z.raw_device(), encoder, pipeline.raw, buffers)?;
+            let sizes_buf =
+                bind_buffer_sizes(self.z.raw_device(), encoder, pipeline.raw, &bindings)?;
 
             let _: () = msg_send![
                 obj(encoder),
@@ -891,6 +907,86 @@ impl GpuBackend for MetalBackend {
     /// `DeviceLocal` strategy and `create_device_buffer` products) are
     /// only readable through the substrate's staging-blit path — a raw
     /// `contents()` read would return stale staging bytes.
+    fn dispatch_v_ex(
+        &self,
+        pipeline: &ComputePipeline,
+        views: &[GpuBufferView<'_>],
+        workgroups: (u32, u32, u32),
+        threads_per_group: (u32, u32, u32),
+    ) -> Result<()> {
+        // Mirror of `dispatch_ex` with view bindings: each binding points
+        // into its PARENT buffer at the view's byte offset, and the
+        // naga buffer-sizes constant reports the VIEW's byte length (the
+        // shader-visible runtime-array length). Metal takes the offset
+        // directly on `setBuffer`; its documented floor for storage
+        // buffers is 4 bytes, which element-aligned views satisfy by
+        // construction (there is no queryable device limit to check —
+        // unlike Vulkan's `minStorageBufferOffsetAlignment`).
+        objc::rc::autoreleasepool(|| unsafe {
+            let cmd: *mut c_void = msg_send![obj(self.z.command_queue()), commandBuffer];
+            if cmd.is_null() {
+                return Err(GpuError::DispatchFailed {
+                    message: "failed to create MTLCommandBuffer".into(),
+                });
+            }
+
+            let encoder: *mut c_void = msg_send![obj(cmd), computeCommandEncoder];
+            if encoder.is_null() {
+                // cmd is autoreleased — do not release it here.
+                return Err(GpuError::DispatchFailed {
+                    message: "failed to create MTLComputeCommandEncoder".into(),
+                });
+            }
+
+            // Set pipeline
+            let _: () =
+                msg_send![obj(encoder), setComputePipelineState: mtl_pipeline(pipeline.raw)];
+
+            // Bind user buffers at view offsets
+            let bindings: Vec<(*mut std::ffi::c_void, u64)> = views
+                .iter()
+                .map(|v| (self.buffer_handle(v.buffer()), v.len_bytes()))
+                .collect();
+            for (i, (handle, offset)) in bindings.iter().enumerate() {
+                let _: () = msg_send![
+                    obj(encoder),
+                    setBuffer: *handle
+                    offset: *offset
+                    atIndex: i as u64
+                ];
+            }
+
+            // Bind the naga buffer-sizes constant (arrayLength support),
+            // with each binding reporting the VIEW's byte length.
+            let sizes_buf =
+                bind_buffer_sizes(self.z.raw_device(), encoder, pipeline.raw, &bindings)?;
+
+            // Dispatch
+            let _: () = msg_send![
+                obj(encoder),
+                dispatchThreadgroups: (workgroups.0 as u64, workgroups.1 as u64, workgroups.2 as u64)
+                threadsPerThreadgroup: (threads_per_group.0 as u64, threads_per_group.1 as u64, threads_per_group.2 as u64)
+            ];
+
+            // Finish
+            let _: () = msg_send![obj(encoder), endEncoding];
+            // Encoded resources are retained by the command buffer — the
+            // sizes buffer can go now (objc ownership rule: new → release).
+            release_sizes_buffer(sizes_buf);
+
+            self.epoch.begin_dispatch();
+
+            let _: () = msg_send![obj(cmd), commit];
+            let _: () = msg_send![obj(cmd), waitUntilCompleted];
+
+            self.epoch.end_dispatch();
+
+            // `commandBuffer` returns an autoreleased object — this pool
+            // drain releases it.
+            Ok(())
+        })
+    }
+
     fn read_buffer<T: bytemuck::Pod>(&self, buffer: &GpuBuffer) -> Result<Vec<T>> {
         // Safety: `raw` was produced by `Box::into_raw::<MetalZuneshaBufferInner>`
         // by this backend and remains valid while the buffer is alive.
@@ -979,10 +1075,15 @@ impl GpuBackend for MetalBackend {
                 ];
 
                 // Bind buffers
-                for (i, buf) in spec.buffers.iter().enumerate() {
+                let bindings: Vec<(*mut std::ffi::c_void, u64)> = spec
+                    .buffers
+                    .iter()
+                    .map(|g| (self.buffer_handle(g), (g.len * g.element_size) as u64))
+                    .collect();
+                for (i, (handle, _)) in bindings.iter().enumerate() {
                     let _: () = msg_send![
                         obj(encoder),
-                        setBuffer: self.buffer_handle(buf)
+                        setBuffer: *handle
                         offset: 0u64
                         atIndex: i as u64
                     ];
@@ -999,7 +1100,7 @@ impl GpuBackend for MetalBackend {
                     self.z.raw_device(),
                     encoder,
                     spec.pipeline.raw,
-                    spec.buffers,
+                    &bindings,
                 ) {
                     Ok(sb) => sb,
                     Err(e) => {

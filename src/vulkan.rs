@@ -52,7 +52,8 @@ use std::ffi::CString;
 use std::sync::Arc;
 
 use crate::{
-    ComputePipeline, DispatchSpec, GpuBackend, GpuBuffer, GpuError, MemoryStrategy, Pulse, Result,
+    ComputePipeline, DispatchSpec, GpuBackend, GpuBuffer, GpuBufferView, GpuError, MemoryStrategy,
+    Pulse, Result,
 };
 
 /// Map Borsalino's public strategy onto the substrate's.
@@ -114,6 +115,11 @@ pub struct VulkanBackend {
     /// (ADR 0003's end state; honest intermediate state per the migration
     /// plan).
     epoch: Arc<crate::epoch::GpuEpochTracker>,
+    /// Device storage-offset alignment limit (Vulkan
+    /// `minStorageBufferOffsetAlignment`) — view offsets must be a
+    /// multiple of this, checked at view dispatch. Read from the
+    /// substrate's `DeviceLimits` at build.
+    storage_offset_alignment: u64,
 }
 
 impl VulkanBackend {
@@ -124,6 +130,16 @@ impl VulkanBackend {
     /// goes through this (the substrate owns the real object).
     fn vk(&self) -> ash::Device {
         self.z.raw_device()
+    }
+
+    /// The device's storage-offset alignment limit in bytes — view
+    /// offsets must be a multiple of this (Vulkan
+    /// `minStorageBufferOffsetAlignment`, e.g. 16 on many NVIDIA
+    /// devices). Exposed so consumers can pack section layouts that
+    /// bind zero-copy.
+    #[must_use]
+    pub fn storage_offset_alignment(&self) -> u64 {
+        self.storage_offset_alignment
     }
 
     /// The `VkBuffer` handle behind a [`GpuBuffer`] — recovered via the
@@ -319,6 +335,7 @@ impl VulkanBackend {
         let timestamp_period = device_props.limits.timestamp_period;
 
         cleanup.armed = false;
+        let storage_offset_alignment = z.limits().min_storage_buffer_offset_alignment;
         Ok(Self {
             z,
             queue_family_index,
@@ -330,6 +347,7 @@ impl VulkanBackend {
             timestamp_pool,
             timestamp_period,
             epoch: Arc::new(crate::epoch::GpuEpochTracker::new()),
+            storage_offset_alignment,
         })
     }
 
@@ -1275,6 +1293,197 @@ impl GpuBackend for VulkanBackend {
     /// delegation — the substrate's locked transfer + staging-copy protocol
     /// (device-local: persistent staging under the submission lock;
     /// host-visible: direct mapping read).
+    fn dispatch_v_ex(
+        &self,
+        pipeline: &ComputePipeline,
+        views: &[GpuBufferView<'_>],
+        workgroups: (u32, u32, u32),
+        _threads_per_group: (u32, u32, u32),
+    ) -> Result<()> {
+        let nbuffers = views.len();
+        if nbuffers > Self::MAX_BUFFER_BINDINGS as usize {
+            return Err(GpuError::InvalidBinding {
+                message: format!(
+                    "{nbuffers} buffers exceeds max {}",
+                    Self::MAX_BUFFER_BINDINGS
+                ),
+            });
+        }
+
+        // ── Device alignment gate (before any GPU work) ────────────
+        //
+        // A storage-buffer descriptor offset must be a multiple of the
+        // device's `minStorageBufferOffsetAlignment`. View offsets are
+        // element-aligned by construction; this is the additional,
+        // device-specific requirement — and only the backend knows the
+        // limit, which is why the check lives here and not in
+        // `GpuBuffer::view`.
+        for (i, view) in views.iter().enumerate() {
+            if view.offset_bytes() % self.storage_offset_alignment != 0 {
+                return Err(GpuError::InvalidBinding {
+                    message: format!(
+                        "view binding {i}: offset {} bytes violates the device storage-offset alignment limit {}",
+                        view.offset_bytes(),
+                        self.storage_offset_alignment
+                    ),
+                });
+            }
+        }
+
+        // ── Allocate command buffer ───────────────────────────────
+
+        let alloc_info = vk::CommandBufferAllocateInfo::default()
+            .command_pool(self.command_pool)
+            .level(vk::CommandBufferLevel::PRIMARY)
+            .command_buffer_count(1);
+
+        let cmd = unsafe {
+            self.vk()
+                .allocate_command_buffers(&alloc_info)
+                .map_err(|e| GpuError::DispatchFailed {
+                    message: format!("vkAllocateCommandBuffers: {e}"),
+                })?
+        }[0];
+
+        // ── Begin command buffer ──────────────────────────────────
+
+        let begin_info = vk::CommandBufferBeginInfo::default()
+            .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
+
+        unsafe {
+            self.vk()
+                .begin_command_buffer(cmd, &begin_info)
+                .map_err(|e| GpuError::DispatchFailed {
+                    message: format!("vkBeginCommandBuffer: {e}"),
+                })?;
+        }
+
+        // ── Bind pipeline ─────────────────────────────────────────
+
+        unsafe {
+            let vk_pipeline = (*(pipeline.raw as *const VulkanPipelineInner)).pipeline;
+            self.vk()
+                .cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, vk_pipeline);
+        }
+
+        // ── Update descriptor set with VIEW offsets/ranges ─────────
+        //
+        // The one structural difference from `dispatch_ex`: each
+        // binding carries the view's byte offset and byte length
+        // instead of `offset(0).range(WHOLE_SIZE)`. The exact range
+        // also fixes the shader-visible runtime-array length to the
+        // view's element count (with `WHOLE_SIZE`, the array length
+        // would report the parent buffer's whole allocation).
+
+        let mut buffer_infos: Vec<vk::DescriptorBufferInfo> = Vec::with_capacity(nbuffers);
+        let mut writes: Vec<vk::WriteDescriptorSet> = Vec::with_capacity(nbuffers);
+
+        // Keep buffer_infos alive on the heap — the writes reference them
+        for view in views.iter() {
+            buffer_infos.push(
+                vk::DescriptorBufferInfo::default()
+                    .buffer(self.buffer_handle(view.buffer()))
+                    .offset(view.offset_bytes())
+                    .range(view.len_bytes()),
+            );
+        }
+
+        for (i, buf_info) in buffer_infos.iter().enumerate() {
+            writes.push(
+                vk::WriteDescriptorSet::default()
+                    .dst_set(self.descriptor_set)
+                    .dst_binding(i as u32)
+                    .dst_array_element(0)
+                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                    .buffer_info(std::slice::from_ref(buf_info)),
+            );
+        }
+
+        unsafe {
+            self.vk().update_descriptor_sets(&writes, &[]);
+        }
+
+        unsafe {
+            self.vk().cmd_bind_descriptor_sets(
+                cmd,
+                vk::PipelineBindPoint::COMPUTE,
+                self.pipeline_layout,
+                0,
+                std::slice::from_ref(&self.descriptor_set),
+                &[],
+            );
+        }
+
+        // ── Dispatch ──────────────────────────────────────────────
+
+        unsafe {
+            self.vk()
+                .cmd_dispatch(cmd, workgroups.0, workgroups.1, workgroups.2);
+        }
+
+        // ── Memory barrier (shader write → host read) ─────────────
+
+        let barrier = vk::MemoryBarrier::default()
+            .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+            .dst_access_mask(vk::AccessFlags::HOST_READ);
+
+        unsafe {
+            self.vk().cmd_pipeline_barrier(
+                cmd,
+                vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::PipelineStageFlags::HOST,
+                vk::DependencyFlags::empty(),
+                std::slice::from_ref(&barrier),
+                &[],
+                &[],
+            );
+        }
+
+        // ── End command buffer ────────────────────────────────────
+
+        unsafe {
+            self.vk()
+                .end_command_buffer(cmd)
+                .map_err(|e| GpuError::DispatchFailed {
+                    message: format!("vkEndCommandBuffer: {e}"),
+                })?;
+        }
+
+        // ── Submit + wait ─────────────────────────────────────────
+
+        let submit_info = vk::SubmitInfo::default().command_buffers(std::slice::from_ref(&cmd));
+
+        self.epoch.begin_dispatch();
+
+        // Same protocol contract as `dispatch_ex`: submit AND wait run
+        // inside `with_compute_queue` (compute queue is externally
+        // synchronized).
+        self.z.with_compute_queue(|queue| unsafe {
+            self.vk()
+                .queue_submit(queue, &[submit_info], vk::Fence::null())
+                .map_err(|e| GpuError::DispatchFailed {
+                    message: format!("vkQueueSubmit: {e}"),
+                })?;
+
+            self.vk()
+                .queue_wait_idle(queue)
+                .map_err(|e| GpuError::DispatchFailed {
+                    message: format!("vkQueueWaitIdle: {e}"),
+                })
+        })?;
+
+        self.epoch.end_dispatch();
+
+        // ── Cleanup ───────────────────────────────────────────────
+
+        unsafe {
+            self.vk()
+                .free_command_buffers(self.command_pool, std::slice::from_ref(&cmd));
+        }
+
+        Ok(())
+    }
+
     fn read_buffer<T: bytemuck::Pod>(&self, buffer: &GpuBuffer) -> Result<Vec<T>> {
         // Safety: `raw` was produced by `Box::into_raw::<ZuneshaBufferInner>`
         // and is still valid (buffer not dropped).
@@ -1359,6 +1568,184 @@ mod tests {
     use super::*;
 
     // ── Substrate integration ─────────────────────────────────────
+
+    /// View-dispatch smoke kernel: copies `arrayLength(&src)` elements
+    /// from binding 0 to binding 1. The arrayLength read doubles as the
+    /// range-semantics probe — with a view bound, the runtime-array
+    /// length must report the VIEW's element count (the descriptor
+    /// range), not the parent buffer's whole allocation.
+    const VIEW_COPY_KERNEL: &str = r#"
+@group(0) @binding(0) var<storage, read_write> src: array<f32>;
+@group(0) @binding(1) var<storage, read_write> dst: array<f32>;
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+    let i = id.x;
+    if (i < arrayLength(&src)) { dst[i] = src[i]; }
+}
+"#;
+
+    /// Helper: an initialised backend, or a skip (the established
+    /// no-Vulkan pattern).
+    fn view_backend() -> Option<VulkanBackend> {
+        match VulkanBackend::init() {
+            Ok(b) => Some(b),
+            Err(e) => {
+                eprintln!("skipping: no Vulkan device ({e})");
+                None
+            }
+        }
+    }
+
+    /// A view at a device-aligned element offset reads exactly its own
+    /// bytes: the copy kernel through `[view, whole_view]` yields the
+    /// parent's elements at the view's offset, and nothing else.
+    #[test]
+    #[serial_test::serial]
+    fn view_dispatch_reads_offset_bytes() {
+        let Some(backend) = view_backend() else {
+            return;
+        };
+        let pipeline = backend.compile("main", VIEW_COPY_KERNEL).unwrap();
+        let data: Vec<f32> = (0..64).map(|i| i as f32).collect();
+        let src = backend.create_buffer(&data).unwrap();
+
+        // An offset that is a multiple of the device limit (whatever it
+        // is on this device), expressed in elements.
+        let align_elems = (backend.storage_offset_alignment() / 4) as usize;
+        let offset = align_elems * 2; // two units past the start
+        let len = 16;
+
+        let dst = backend.create_buffer_uninit::<f32>(len).unwrap();
+        let views = [src.view(offset, len).unwrap(), dst.whole_view().unwrap()];
+        backend.dispatch_v(&pipeline, &views, (1, 1, 1)).unwrap();
+
+        let got: Vec<f32> = backend.read_buffer(&dst).unwrap();
+        assert_eq!(got, data[offset..offset + len]);
+    }
+
+    /// `whole_view` dispatch is bit-identical to plain `dispatch` — the
+    /// view door must not change what the whole-buffer door produced.
+    #[test]
+    #[serial_test::serial]
+    fn whole_view_dispatch_matches_plain_dispatch() {
+        let Some(backend) = view_backend() else {
+            return;
+        };
+        let pipeline = backend.compile("main", VIEW_COPY_KERNEL).unwrap();
+        let data: Vec<f32> = (0..64).map(|i| i as f32 + 0.5).collect();
+        let src = backend.create_buffer(&data).unwrap();
+
+        let dst_plain = backend.create_buffer_uninit::<f32>(64).unwrap();
+        backend
+            .dispatch(&pipeline, &[&src, &dst_plain], (1, 1, 1))
+            .unwrap();
+
+        let dst_view = backend.create_buffer_uninit::<f32>(64).unwrap();
+        let views = [src.whole_view().unwrap(), dst_view.whole_view().unwrap()];
+        backend.dispatch_v(&pipeline, &views, (1, 1, 1)).unwrap();
+
+        let plain: Vec<f32> = backend.read_buffer(&dst_plain).unwrap();
+        let via_view: Vec<f32> = backend.read_buffer(&dst_view).unwrap();
+        assert_eq!(plain, via_view);
+        assert_eq!(plain, data);
+    }
+
+    /// The shader-visible runtime-array length of a view binding is the
+    /// VIEW's span — not the parent buffer's whole allocation. (With
+    /// `WHOLE_SIZE` ranges this would report the parent; the view binds
+    /// an exact byte range, and the array length follows it.)
+    #[test]
+    #[serial_test::serial]
+    fn view_binding_array_length_reports_view_span() {
+        let Some(backend) = view_backend() else {
+            return;
+        };
+        let kernel = r#"
+@group(0) @binding(0) var<storage, read_write> src: array<f32>;
+@group(0) @binding(1) var<storage, read_write> dst: array<f32>;
+@compute @workgroup_size(1)
+fn main() { dst[0] = f32(arrayLength(&src)); }
+"#;
+        let pipeline = backend.compile("main", kernel).unwrap();
+        let data: Vec<f32> = vec![0.0; 64];
+        let src = backend.create_buffer(&data).unwrap();
+
+        let align_elems = (backend.storage_offset_alignment() / 4) as usize;
+        let view_len = 16;
+        let dst = backend.create_buffer_uninit::<f32>(1).unwrap();
+        let views = [
+            src.view(align_elems, view_len).unwrap(),
+            dst.whole_view().unwrap(),
+        ];
+        backend.dispatch_v(&pipeline, &views, (1, 1, 1)).unwrap();
+
+        let got: Vec<f32> = backend.read_buffer(&dst).unwrap();
+        assert_eq!(got, vec![view_len as f32]);
+    }
+
+    /// View span validation: past-the-end, zero-length, and offset at
+    /// the very end all reject at VIEW CREATION — before any backend
+    /// call.
+    #[test]
+    #[serial_test::serial]
+    fn view_span_validation_rejects() {
+        let Some(backend) = view_backend() else {
+            return;
+        };
+        let src = backend.create_buffer(&[0.0f32; 64]).unwrap();
+
+        // 60 + 8 elements exceeds the 64-element buffer.
+        let past_end = src.view(60, 8);
+        assert!(matches!(past_end, Err(GpuError::InvalidBinding { .. })));
+
+        let zero_len = src.view(0, 0);
+        assert!(matches!(zero_len, Err(GpuError::InvalidBinding { .. })));
+
+        let offset_at_end = src.view(64, 1);
+        assert!(matches!(
+            offset_at_end,
+            Err(GpuError::InvalidBinding { .. })
+        ));
+    }
+
+    /// A view whose byte offset violates the device's
+    /// `minStorageBufferOffsetAlignment` rejects at dispatch, naming
+    /// the limit. Element-aligned f32 views are 4-byte aligned; any
+    /// device limit above 4 makes the 1-element offset a violation.
+    /// (When the limit IS 4, every element-aligned view satisfies it —
+    /// the rejection is structurally unreachable and the test records
+    /// that instead of silently passing.)
+    #[test]
+    #[serial_test::serial]
+    fn view_alignment_rejects_below_device_limit() {
+        let Some(backend) = view_backend() else {
+            return;
+        };
+        let pipeline = backend.compile("main", VIEW_COPY_KERNEL).unwrap();
+        let limit = backend.storage_offset_alignment();
+        eprintln!("device minStorageBufferOffsetAlignment: {limit} bytes");
+        if limit <= 4 {
+            eprintln!(
+                "device limit is {limit} bytes: every element-aligned view satisfies it; nothing to reject"
+            );
+            return;
+        }
+        let src = backend.create_buffer(&[0.0f32; 64]).unwrap();
+        let dst = backend.create_buffer_uninit::<f32>(1).unwrap();
+        // 1 element = 4 bytes: below any limit > 4.
+        let misaligned = src.view(1, 1).unwrap();
+        let views = [misaligned, dst.whole_view().unwrap()];
+        let err = backend
+            .dispatch_v(&pipeline, &views, (1, 1, 1))
+            .expect_err("misaligned view offset must reject");
+        let GpuError::InvalidBinding { message } = &err else {
+            panic!("expected InvalidBinding, got {err:?}");
+        };
+        assert!(
+            message.contains("alignment"),
+            "error must name the alignment limit, got: {message}"
+        );
+    }
 
     /// `init()` builds on a substrate device; the returned backend hands
     /// that same device back via `into_zunesha` (still usable after the

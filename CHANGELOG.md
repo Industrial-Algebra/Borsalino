@@ -4,6 +4,39 @@ All notable changes to Borsalino are documented in this file.
 
 ## [Unreleased]
 
+### Added — `GpuBufferView`: byte-ranged view bindings (T2d-1, substrate)
+
+- `GpuBuffer::view(offset_elements, len_elements)` and
+  `whole_view()` — a borrowed, element-aligned view into an existing
+  buffer, span-validated at creation (zero-length and past-the-end
+  spans reject before any backend call).
+- `GpuBackend::dispatch_v` / `dispatch_v_ex` — dispatch with views
+  bound at byte offsets instead of whole buffers. This is the substrate
+  primitive for manifest-driven weight binding: one buffer holds a
+  whole data section, each manifest entry binds as a view of its span.
+  **Required trait methods** — a backend that cannot bind views fails
+  at compile time, not silently (the one breaking edge for external
+  `GpuBackend` implementors; borsalino versions as 0.9.0 at release).
+- Vulkan: view bindings carry `offset(bytes).range(len)` — the exact
+  range also fixes the shader-visible runtime-array length to the
+  view's element count (`arrayLength` reports the view, not the parent
+  allocation). Offsets violating the device's
+  `minStorageBufferOffsetAlignment` reject at dispatch with the limit
+  named (the 5080 reports 16); the limit is exposed via
+  `VulkanBackend::storage_offset_alignment()` so section layouts can
+  be packed to bind zero-copy.
+- Metal: `setBuffer` at the view offset with naga's `_mslBufferSizes`
+  reporting the view's byte length (Metal bindings carry no range, so
+  the sizes constant is the only shader-visible length). The
+  `bind_buffer_sizes` signature is now binding-pairs
+  `(handle, byte_len)` — behavior-preserving for whole-buffer callers.
+  Compile-verified for `aarch64-apple-darwin`; runtime verification
+  waits for Metal hardware.
+- Views are **operand** bindings: they borrow the parent (cannot
+  outlive it), never allocate, and are never read back directly.
+  Outputs stay whole buffers. Existing `dispatch`/`dispatch_ex` are
+  untouched.
+
 ### Added — borsalino-tensor T1: CPU reference for L0–L2 (2026-10-26)
 
 - `borsalino-tensor::cpu` — the CPU reference implementation of the whole
