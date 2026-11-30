@@ -48,8 +48,8 @@ All notable changes to Borsalino are documented in this file.
 - Metal: `setBuffer` at the view offset with naga's `_mslBufferSizes`
   reporting the view's byte length (Metal bindings carry no range, so
   the sizes constant is the only shader-visible length). The
-  `bind_buffer_sizes` signature is now binding-pairs
-  `(handle, byte_len)` — behavior-preserving for whole-buffer callers.
+  `bind_buffer_sizes` signature is now plain byte lengths
+  (`&[u64]`) — behavior-preserving for whole-buffer callers.
   Compile-verified for `aarch64-apple-darwin`; runtime verification
   waits for Metal hardware.
 - Views are **operand** bindings: they borrow the parent (cannot
