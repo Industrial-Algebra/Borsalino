@@ -507,7 +507,9 @@ fn typed_empty_contracts_match_harness_dispatched_results() {
     // 0.0 for zero terms).
     let empty =
         GpuTensor::from_host(&ctx, &[], &Shape::new(&[0]).expect("fixture")).expect("upload");
-    let got = empty.sum().expect("empty sum").to_host().expect("rb");
+    let got_t = empty.sum().expect("empty sum");
+    assert_eq!(got_t.shape().dims(), &[] as &[u32]); // rank-0 scalar
+    let got = got_t.to_host().expect("rb");
     let shape = Shape::new(&[0]).expect("fixture");
     let want = ctx.execute_sum(&[], &shape).expect("harness empty sum");
     assert_eq!(bits(&got), bits(&want));
@@ -529,11 +531,9 @@ fn typed_empty_contracts_match_harness_dispatched_results() {
         GpuTensor::from_host(&ctx, &[], &Shape::new(&[3, 0]).expect("fixture")).expect("upload");
     let r =
         GpuTensor::from_host(&ctx, &[], &Shape::new(&[0, 2]).expect("fixture")).expect("upload");
-    let got = l
-        .matmul(&r.as_ref())
-        .expect("K=0 matmul")
-        .to_host()
-        .expect("rb");
+    let got_t = l.matmul(&r.as_ref()).expect("K=0 matmul");
+    assert_eq!(got_t.shape().dims(), &[3, 2]);
+    let got = got_t.to_host().expect("rb");
     let ls = Shape::new(&[3, 0]).expect("fixture");
     let rs = Shape::new(&[0, 2]).expect("fixture");
     let want = ctx
@@ -545,11 +545,9 @@ fn typed_empty_contracts_match_harness_dispatched_results() {
     // rowwise_l2_norm on [2, 0]: two zero rows == harness result.
     let t =
         GpuTensor::from_host(&ctx, &[], &Shape::new(&[2, 0]).expect("fixture")).expect("upload");
-    let got = t
-        .rowwise_l2_norm()
-        .expect("[2,0] norm")
-        .to_host()
-        .expect("rb");
+    let got_t = t.rowwise_l2_norm().expect("[2,0] norm");
+    assert_eq!(got_t.shape().dims(), &[2]);
+    let got = got_t.to_host().expect("rb");
     let s = Shape::new(&[2, 0]).expect("fixture");
     let want = ctx.execute_rowwise_l2_norm(&[], &s).expect("harness [2,0]");
     assert_eq!(bits(&got), bits(&want));
@@ -560,11 +558,11 @@ fn typed_empty_contracts_match_harness_dispatched_results() {
         GpuTensor::from_host(&ctx, &[], &Shape::new(&[1, 0, 3]).expect("fixture")).expect("upload");
     let m =
         GpuTensor::from_host(&ctx, &[], &Shape::new(&[1, 0]).expect("fixture")).expect("upload");
-    let got = v
-        .masked_mean(&m.as_ref())
-        .expect("zero-S mean")
-        .to_host()
-        .expect("rb");
+    let got_t = v.masked_mean(&m.as_ref()).expect("zero-S mean");
+    // Shape too, not just values: [1,3] zeros and [3] zeros compare
+    // equal by value (r2 P3).
+    assert_eq!(got_t.shape().dims(), &[1, 3]);
+    let got = got_t.to_host().expect("rb");
     let vs = Shape::new(&[1, 0, 3]).expect("fixture");
     let ms = Shape::new(&[1, 0]).expect("fixture");
     let want = ctx
@@ -579,11 +577,9 @@ fn typed_empty_contracts_match_harness_dispatched_results() {
         .expect("upload");
     let r = GpuTensor::from_host(&ctx, &[], &Shape::new(&[1, 1, 0, 2]).expect("fixture"))
         .expect("upload");
-    let got = l
-        .batched_matmul(&r.as_ref())
-        .expect("D=0 batched")
-        .to_host()
-        .expect("rb");
+    let got_t = l.batched_matmul(&r.as_ref()).expect("D=0 batched");
+    assert_eq!(got_t.shape().dims(), &[1, 1, 2, 2]);
+    let got = got_t.to_host().expect("rb");
     let ls = Shape::new(&[1, 1, 2, 0]).expect("fixture");
     let rs = Shape::new(&[1, 1, 0, 2]).expect("fixture");
     let want = ctx
