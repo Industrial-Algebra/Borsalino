@@ -96,6 +96,113 @@ impl borsalino::GpuBackend for ErrBackend {
     fn timestamp(&self) -> borsalino::Result<u64> {
         Err(borsalino::GpuError::NoBackend)
     }
+    fn storage_offset_alignment(&self) -> u64 {
+        // The 5080's Vulkan limit — lets the CPU-only regression below
+        // exercise the alignment pre-check without a GPU.
+        16
+    }
+}
+
+// ── CPU-only guard-order regressions (r1 #78 P2) ─────────────────────
+//
+// ErrBackend fails every backend call; a guard that runs BEFORE the
+// backend produces its own error type, which is exactly what these
+// assert — the gate ordering, not the failure.
+
+#[test]
+fn typed_from_host_span_check_precedes_upload() {
+    let ctx = TensorGpu::new(ErrBackend).into_shared();
+    // A span mismatch must reject at the gate — NOT at the (failing)
+    // upload. If the ordering broke, this would be GpuDispatch.
+    let err = GpuTensor::from_host(&ctx, &[1.0; 5], &Shape::new(&[2, 3]).expect("fixture"))
+        .expect_err("span mismatch");
+    assert!(
+        matches!(
+            err,
+            borsalino_tensor::error::TensorError::ByteLenMismatch { .. }
+        ),
+        "span check must fire before the upload, got {err:?}"
+    );
+}
+
+#[test]
+fn weight_store_validation_precedes_upload() {
+    let ctx = TensorGpu::new(ErrBackend).into_shared();
+    use borsalino_tensor::manifest::{
+        DeterminismPolicy, ManifestDtype, ManifestEntry, ManifestLayout, TensorManifest,
+    };
+    // Overlapping spans: validate_manifest rejects BEFORE the (failing)
+    // section upload.
+    let manifest = TensorManifest {
+        entries: vec![
+            ManifestEntry {
+                name: "a".to_string(),
+                shape: vec![2],
+                byte_offset: 0,
+                byte_len: 8,
+            },
+            ManifestEntry {
+                name: "b".to_string(),
+                shape: vec![2],
+                byte_offset: 4,
+                byte_len: 8,
+            },
+        ],
+        dtype: ManifestDtype::F32,
+        layout: ManifestLayout::RowMajorContiguous,
+        determinism: DeterminismPolicy::pinned(),
+    };
+    let err = WeightStore::device(&ctx, &manifest, &[0u8; 16]).expect_err("overlap");
+    assert!(
+        matches!(
+            err,
+            borsalino_tensor::error::TensorError::OverlappingEntries { .. }
+        ),
+        "manifest validation must fire before the upload, got {err:?}"
+    );
+}
+
+#[test]
+fn weight_store_alignment_precedes_upload() {
+    let ctx = TensorGpu::new(ErrBackend).into_shared();
+    use borsalino_tensor::manifest::{
+        DeterminismPolicy, ManifestDtype, ManifestEntry, ManifestLayout, TensorManifest,
+    };
+    // A VALID manifest whose second entry sits at byte 8: 4-aligned
+    // (the f32 contract) but not 16-aligned (ErrBackend's declared
+    // limit, above). The alignment pre-check fires BEFORE the upload.
+    let manifest = TensorManifest {
+        entries: vec![
+            ManifestEntry {
+                name: "a".to_string(),
+                shape: vec![2],
+                byte_offset: 0,
+                byte_len: 8,
+            },
+            ManifestEntry {
+                name: "b".to_string(),
+                shape: vec![1],
+                byte_offset: 8,
+                byte_len: 4,
+            },
+        ],
+        dtype: ManifestDtype::F32,
+        layout: ManifestLayout::RowMajorContiguous,
+        determinism: DeterminismPolicy::pinned(),
+    };
+    let err = WeightStore::device(&ctx, &manifest, &[0u8; 12]).expect_err("misaligned");
+    match &err {
+        borsalino_tensor::error::TensorError::UnalignedOffset {
+            name,
+            offset,
+            alignment,
+        } => {
+            assert_eq!(name, "b");
+            assert_eq!(*offset, 8);
+            assert_eq!(*alignment, 16);
+        }
+        _ => panic!("alignment pre-check must fire before the upload, got {err:?}"),
+    }
 }
 
 // ── helpers ───────────────────────────────────────────────────────────
@@ -446,21 +553,64 @@ fn typed_empty_contracts_match_harness_dispatched_results() {
     let s = Shape::new(&[2, 0]).expect("fixture");
     let want = ctx.execute_rowwise_l2_norm(&[], &s).expect("harness [2,0]");
     assert_eq!(bits(&got), bits(&want));
+
+    // masked_mean with zero tokens: [1,0,3] + [1,0] -> [1,3] zeros ==
+    // harness's dispatched result (every row is all-masked: 0.0).
+    let v =
+        GpuTensor::from_host(&ctx, &[], &Shape::new(&[1, 0, 3]).expect("fixture")).expect("upload");
+    let m =
+        GpuTensor::from_host(&ctx, &[], &Shape::new(&[1, 0]).expect("fixture")).expect("upload");
+    let got = v
+        .masked_mean(&m.as_ref())
+        .expect("zero-S mean")
+        .to_host()
+        .expect("rb");
+    let vs = Shape::new(&[1, 0, 3]).expect("fixture");
+    let ms = Shape::new(&[1, 0]).expect("fixture");
+    let want = ctx
+        .execute_masked_mean(&[], &[], &[&vs, &ms])
+        .expect("harness zero-S");
+    assert_eq!(bits(&got), bits(&want));
+    assert_eq!(want, vec![0.0; 3]);
+
+    // batched_matmul with D=0: [1,1,2,0] x [1,1,0,2] -> [1,1,2,2]
+    // zeros == harness's dispatched result.
+    let l = GpuTensor::from_host(&ctx, &[], &Shape::new(&[1, 1, 2, 0]).expect("fixture"))
+        .expect("upload");
+    let r = GpuTensor::from_host(&ctx, &[], &Shape::new(&[1, 1, 0, 2]).expect("fixture"))
+        .expect("upload");
+    let got = l
+        .batched_matmul(&r.as_ref())
+        .expect("D=0 batched")
+        .to_host()
+        .expect("rb");
+    let ls = Shape::new(&[1, 1, 2, 0]).expect("fixture");
+    let rs = Shape::new(&[1, 1, 0, 2]).expect("fixture");
+    let want = ctx
+        .execute_batched_matmul(&[], &[], &[&ls, &rs])
+        .expect("harness D=0");
+    assert_eq!(bits(&got), bits(&want));
+    assert_eq!(want, vec![0.0; 4]);
 }
 
 // ── WeightStore ───────────────────────────────────────────────────────
 
-fn manifest_fixture() -> (borsalino_tensor::manifest::TensorManifest, Vec<u8>) {
+fn manifest_fixture(alignment: u64) -> (borsalino_tensor::manifest::TensorManifest, Vec<u8>, u64) {
     use borsalino_tensor::manifest::{
         DeterminismPolicy, ManifestDtype, ManifestEntry, ManifestLayout, TensorManifest,
     };
-    // Two f32 weights, offsets 16-ALIGNED (the 5080's Vulkan storage
-    // offset limit — entries at 4-aligned-only offsets would reject).
+    // Two f32 weights. The second entry's offset is padded UP to the
+    // backend's storage-offset alignment (r1 P2: hardcoded 32 would
+    // ERROR on a device whose limit is, e.g., 256 — the store's
+    // pre-check would reject the fixture, not the code under test).
+    // On the 5080 (limit 16) the offset stays 32.
     let a: Vec<f32> = (0..8).map(|i| i as f32 * 0.5).collect(); // [2,4], 32 bytes
     let b: Vec<f32> = (0..6).map(|i| -(i as f32) * 0.25).collect(); // [6], 24 bytes
-    let mut data = vec![0u8; 32 + 24];
+    let offset_b = 32u64.div_ceil(alignment) * alignment;
+    let total = offset_b + 24;
+    let mut data = vec![0u8; total as usize];
     data[0..32].copy_from_slice(borsalino::bytemuck::cast_slice(&a));
-    data[32..56].copy_from_slice(borsalino::bytemuck::cast_slice(&b));
+    data[offset_b as usize..total as usize].copy_from_slice(borsalino::bytemuck::cast_slice(&b));
     let manifest = TensorManifest {
         entries: vec![
             ManifestEntry {
@@ -472,7 +622,7 @@ fn manifest_fixture() -> (borsalino_tensor::manifest::TensorManifest, Vec<u8>) {
             ManifestEntry {
                 name: "l1.bias".to_string(),
                 shape: vec![6],
-                byte_offset: 32,
+                byte_offset: offset_b,
                 byte_len: 24,
             },
         ],
@@ -480,7 +630,7 @@ fn manifest_fixture() -> (borsalino_tensor::manifest::TensorManifest, Vec<u8>) {
         layout: ManifestLayout::RowMajorContiguous,
         determinism: DeterminismPolicy::pinned(),
     };
-    (manifest, data)
+    (manifest, data, offset_b)
 }
 
 #[test]
@@ -488,7 +638,7 @@ fn manifest_fixture() -> (borsalino_tensor::manifest::TensorManifest, Vec<u8>) {
 fn weight_store_device_binds_and_executes() {
     let Some(backend) = gpu() else { return };
     let ctx = TensorGpu::new(backend).into_shared();
-    let (manifest, data) = manifest_fixture();
+    let (manifest, data, _) = manifest_fixture(ctx.backend().storage_offset_alignment());
     let store = WeightStore::device(&ctx, &manifest, &data).expect("store");
 
     // The weight views execute against a host-built operand and match
@@ -520,14 +670,16 @@ fn weight_store_device_binds_and_executes() {
 fn weight_store_device_and_pinned_agree_bit_for_bit() {
     let Some(backend) = gpu() else { return };
     let ctx = TensorGpu::new(backend).into_shared();
-    let (manifest, data) = manifest_fixture();
+    let (manifest, data, offset_b) = manifest_fixture(ctx.backend().storage_offset_alignment());
     let device = WeightStore::device(&ctx, &manifest, &data).expect("device store");
     // `pinned` borrows the host bytes — the store ties their lifetime.
     let pinned = WeightStore::pinned(&ctx, &manifest, &data).expect("pinned store");
 
     // Elementwise add against a [6] ones tensor through both stores —
     // the same op, the same operands, bit-for-bit comparison.
-    let w_host: Vec<f32> = borsalino::bytemuck::cast_slice(&data[32..56]).to_vec();
+    let w_host: Vec<f32> =
+        borsalino::bytemuck::cast_slice(&data[offset_b as usize..(offset_b + 24) as usize])
+            .to_vec();
     let ones: Vec<f32> = vec![1.0; 6];
     let o = GpuTensor::from_host(&ctx, &ones, &Shape::new(&[6]).expect("fixture")).expect("upload");
     let via_device = o

@@ -6,6 +6,26 @@ follows [Semantic Versioning](https://semver.org).
 
 ## [Unreleased]
 
+### Fixed — T2d-2 review round 1
+
+- The weight-store test fixture hardcoded a 32-byte second-entry
+  offset, which would ERROR on any device whose storage-offset
+  alignment limit exceeds 32 (e.g. 256 on some iGPUs) — the store's
+  pre-check would reject the fixture, not the code under test. The
+  fixture now pads the offset up to the backend's reported alignment
+  (r1 P2).
+- The empty-contract equivalence set was missing two of the claimed
+  comparisons: zero-token `masked_mean` (`[1,0,3]+[1,0]` → zeros) and
+  zero-`D` `batched_matmul` (`[1,1,2,0]×[1,1,0,2]` → zeros) — both now
+  pinned against the harness door's dispatched results, bit-for-bit
+  (r1 P2).
+- CPU-only guard-order regressions added (r1 P2): the `from_host` span
+  check, the store's manifest validation, and the store's alignment
+  pre-check each provably fire BEFORE the backend call — ErrBackend
+  (with its declared limit overridden to 16) distinguishes gate errors
+  from upload failures. The op-level gate order is the same gate
+  machinery the harness door's ErrBackend regressions already pin.
+
 ### Added — T2d-2: the consumer-facing typed execution API (feature `gpu`)
 
 - `gpu::typed::GpuTensor<B>` — a typed, device-resident f32 tensor
