@@ -288,6 +288,119 @@ impl Drop for GpuBuffer {
     }
 }
 
+/// A borrowed, byte-ranged view into an existing [`GpuBuffer`].
+///
+/// Created with [`GpuBuffer::view`] (element-offset/element-count) or
+/// [`GpuBuffer::whole_view`], and bound at dispatch through
+/// [`GpuBackend::dispatch_v`]. A view borrows its parent buffer, so the
+/// borrow checker guarantees it cannot outlive the memory it points at;
+/// it never allocates and is never read back directly — it is an
+/// **operand** binding. Outputs stay whole buffers (bound via
+/// `whole_view`).
+///
+/// The byte offset is element-aligned by construction (it is a multiple
+/// of the parent buffer's element size). Backends with a device
+/// storage-offset alignment limit (Vulkan's
+/// `minStorageBufferOffsetAlignment`) reject views whose offset violates
+/// that limit at dispatch time, naming the limit — alignment is a device
+/// fact only the backend knows.
+///
+/// Weight sections are the motivating consumer: one buffer holds a
+/// whole checkpoint data section, and each manifest entry binds as a
+/// view of its byte span — no per-entry buffers, no repacking.
+#[derive(Debug, Clone, Copy)]
+pub struct GpuBufferView<'a> {
+    buffer: &'a GpuBuffer,
+    offset_bytes: u64,
+    len_bytes: u64,
+}
+
+impl GpuBuffer {
+    /// A view of `len_elements` elements starting at `offset_elements`.
+    ///
+    /// The span is validated against this buffer's element count:
+    /// `offset_elements + len_elements` must be within the buffer, and
+    /// `len_elements` must be non-zero (a zero-length storage binding is
+    /// not a valid operand; empty outputs are skipped at dispatch, not
+    /// bound).
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::InvalidBinding`] on a zero-length view or a span past
+    /// the end of the buffer.
+    pub fn view(&self, offset_elements: usize, len_elements: usize) -> Result<GpuBufferView<'_>> {
+        if len_elements == 0 {
+            return Err(GpuError::InvalidBinding {
+                message: "zero-length view: a storage binding must cover at least one element"
+                    .to_string(),
+            });
+        }
+        if offset_elements > self.len {
+            return Err(GpuError::InvalidBinding {
+                message: format!(
+                    "view offset {offset_elements} elements is past the end of a {}-element buffer",
+                    self.len
+                ),
+            });
+        }
+        let remaining = self.len - offset_elements;
+        if len_elements > remaining {
+            // No endpoint arithmetic here: `offset + len` can overflow
+            // `usize` (r1 P3-class trap: the error path itself must not
+            // panic — `view(1, usize::MAX)`), and the two values are
+            // each printed safely.
+            return Err(GpuError::InvalidBinding {
+                message: format!(
+                    "view of {len_elements} elements at offset {offset_elements} exceeds the {remaining}-element remainder of a {}-element buffer",
+                    self.len
+                ),
+            });
+        }
+        // The byte conversion cannot overflow: the span was validated
+        // against `self.len`, and a real allocation of `len *
+        // element_size` bytes exists by construction — the products are
+        // bounded by that.
+        let offset_bytes = (offset_elements * self.element_size) as u64;
+        let len_bytes = (len_elements * self.element_size) as u64;
+        Ok(GpuBufferView {
+            buffer: self,
+            offset_bytes,
+            len_bytes,
+        })
+    }
+
+    /// The whole buffer as a view — the view form of a whole-buffer
+    /// binding.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::InvalidBinding`] if the buffer is empty (a
+    /// zero-length binding is invalid; see [`GpuBuffer::view`]).
+    pub fn whole_view(&self) -> Result<GpuBufferView<'_>> {
+        self.view(0, self.len)
+    }
+}
+
+impl<'a> GpuBufferView<'a> {
+    /// The parent buffer this view points into.
+    #[must_use]
+    pub fn buffer(&self) -> &'a GpuBuffer {
+        self.buffer
+    }
+
+    /// The byte offset of the view within its parent buffer.
+    #[must_use]
+    pub const fn offset_bytes(&self) -> u64 {
+        self.offset_bytes
+    }
+
+    /// The byte length of the view.
+    #[must_use]
+    pub const fn len_bytes(&self) -> u64 {
+        self.len_bytes
+    }
+}
+
 /// Handle to an in-flight asynchronous dispatch.
 ///
 /// Created by [`GpuBackend::dispatch_async`]. Call [`Pulse::wait`]
@@ -523,6 +636,39 @@ pub trait GpuBackend: Sized {
         &self,
         pipeline: &ComputePipeline,
         buffers: &[&GpuBuffer],
+        workgroups: (u32, u32, u32),
+        threads_per_group: (u32, u32, u32),
+    ) -> Result<()>;
+
+    /// Dispatch with buffer **views** (byte-ranged bindings).
+    ///
+    /// Like [`dispatch`](GpuBackend::dispatch), but each binding is a
+    /// [`GpuBufferView`] — an element-aligned sub-range of an existing
+    /// buffer — instead of a whole [`GpuBuffer`]. This is the substrate
+    /// primitive for manifest-driven weight binding: one buffer holds a
+    /// whole data section, and each entry binds as a view of its span.
+    /// Whole buffers participate as `whole_view()`.
+    ///
+    /// Backends that impose a storage-offset alignment limit reject
+    /// views whose offset violates it, naming the limit. The default
+    /// threadgroup size matches [`dispatch`](GpuBackend::dispatch).
+    fn dispatch_v(
+        &self,
+        pipeline: &ComputePipeline,
+        views: &[GpuBufferView<'_>],
+        workgroups: (u32, u32, u32),
+    ) -> Result<()> {
+        self.dispatch_v_ex(pipeline, views, workgroups, (256, 1, 1))
+    }
+
+    /// Dispatch with buffer views and an explicit threadgroup size.
+    ///
+    /// Like [`dispatch_v`](GpuBackend::dispatch_v), but each workgroup
+    /// contains `threads_per_group` threads rather than the default 256.
+    fn dispatch_v_ex(
+        &self,
+        pipeline: &ComputePipeline,
+        views: &[GpuBufferView<'_>],
         workgroups: (u32, u32, u32),
         threads_per_group: (u32, u32, u32),
     ) -> Result<()>;
@@ -785,6 +931,15 @@ impl GpuBackend for NoBackendStub {
     ) -> Result<()> {
         Err(GpuError::NoBackend)
     }
+    fn dispatch_v_ex(
+        &self,
+        _pipeline: &ComputePipeline,
+        _views: &[GpuBufferView<'_>],
+        _workgroups: (u32, u32, u32),
+        _threads_per_group: (u32, u32, u32),
+    ) -> Result<()> {
+        Err(GpuError::NoBackend)
+    }
     fn read_buffer<T: bytemuck::Pod>(&self, _buffer: &GpuBuffer) -> Result<Vec<T>> {
         Err(GpuError::NoBackend)
     }
@@ -835,6 +990,52 @@ pub fn init() -> Result<NoBackendStub> {
 mod tests {
     use super::*;
     use crate::epoch::GpuEpochTracker;
+
+    /// A bare `GpuBuffer` for view-constructor tests — no backend needed:
+    /// `view` is pure span arithmetic over `(len, element_size)`. The
+    /// no-op drop fn makes dropping the null-raw handle safe.
+    fn fake_buffer(elements: usize, element_size: usize) -> GpuBuffer {
+        GpuBuffer {
+            raw: std::ptr::null_mut(),
+            len: elements,
+            element_size,
+            drop_fn: |_| {},
+            contents_fn: |_| std::ptr::null(),
+        }
+    }
+
+    /// r1 P1 regression: `view(1, usize::MAX)` must return an
+    /// `InvalidBinding` error, not panic computing the error message
+    /// (`offset + len` overflowed `usize` inside the `format!`).
+    #[test]
+    fn view_span_error_never_panics_on_huge_len() {
+        let buf = fake_buffer(8, 4);
+        // offset within, len saturating usize: the span check must
+        // reject without endpoint arithmetic.
+        let r = buf.view(1, usize::MAX);
+        assert!(matches!(r, Err(GpuError::InvalidBinding { .. })), "{r:?}");
+    }
+
+    /// The zero-length and past-the-end rejections (backend-free).
+    #[test]
+    fn view_constructor_rejects_empty_and_past_end() {
+        let buf = fake_buffer(8, 4);
+        assert!(matches!(
+            buf.view(0, 0),
+            Err(GpuError::InvalidBinding { .. })
+        ));
+        assert!(matches!(
+            buf.view(8, 1),
+            Err(GpuError::InvalidBinding { .. })
+        ));
+        assert!(matches!(
+            buf.view(9, 1),
+            Err(GpuError::InvalidBinding { .. })
+        ));
+        // The maximal VALID view is fine.
+        assert!(buf.view(0, 8).is_ok());
+        assert!(buf.view(7, 1).is_ok());
+    }
 
     #[test]
     fn dispatch_config_verify_pass() {

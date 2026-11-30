@@ -418,6 +418,15 @@ impl borsalino::GpuBackend for ErrBackend {
     ) -> borsalino::Result<Vec<T>> {
         Err(borsalino::GpuError::NoBackend)
     }
+    fn dispatch_v_ex(
+        &self,
+        _pipeline: &borsalino::ComputePipeline,
+        _views: &[borsalino::GpuBufferView<'_>],
+        _workgroups: (u32, u32, u32),
+        _threads_per_group: (u32, u32, u32),
+    ) -> borsalino::Result<()> {
+        Err(borsalino::GpuError::NoBackend)
+    }
     fn timestamp(&self) -> borsalino::Result<u64> {
         Err(borsalino::GpuError::NoBackend)
     }

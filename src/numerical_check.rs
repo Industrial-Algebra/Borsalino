@@ -1009,6 +1009,23 @@ mod tests {
             self.dispatch(pipeline, buffers, workgroups)
         }
 
+        fn dispatch_v_ex(
+            &self,
+            pipeline: &crate::ComputePipeline,
+            views: &[crate::GpuBufferView<'_>],
+            workgroups: (u32, u32, u32),
+            threads_per_group: (u32, u32, u32),
+        ) -> crate::Result<()> {
+            // Views de-sugar to whole-buffer dispatch on this fake: the
+            // simulated linear kernel has no view semantics to honor
+            // (whole-buffer spans only), so re-bind each view's parent
+            // buffer and delegate. The view offsets are recorded in the
+            // dispatch log via the parent handles — the same identity
+            // the DeepReinforce protocol compares.
+            let parents: Vec<&crate::GpuBuffer> = views.iter().map(|v| v.buffer()).collect();
+            self.dispatch_ex(pipeline, &parents, workgroups, threads_per_group)
+        }
+
         fn read_buffer<T: bytemuck::Pod>(
             &self,
             buffer: &crate::GpuBuffer,
