@@ -6,6 +6,64 @@ follows [Semantic Versioning](https://semver.org).
 
 ## [Unreleased]
 
+### Fixed — T2d-2 review round 1
+
+- The weight-store test fixture hardcoded a 32-byte second-entry
+  offset, which would ERROR on any device whose storage-offset
+  alignment limit exceeds 32 (e.g. 256 on some iGPUs) — the store's
+  pre-check would reject the fixture, not the code under test. The
+  fixture now pads the offset up to the backend's reported alignment
+  (r1 P2).
+- The empty-contract equivalence set was missing two of the claimed
+  comparisons: zero-token `masked_mean` (`[1,0,3]+[1,0]` → zeros) and
+  zero-`D` `batched_matmul` (`[1,1,2,0]×[1,1,0,2]` → zeros) — both now
+  pinned against the harness door's dispatched results, bit-for-bit
+  (r1 P2).
+- CPU-only guard-order regressions added (r1 P2): the `from_host` span
+  check, the store's manifest validation, and the store's alignment
+  pre-check each provably fire BEFORE the backend call — ErrBackend
+  (with its declared limit overridden to 16) distinguishes gate errors
+  from upload failures. The op-level gate order is the same gate
+  machinery the harness door's ErrBackend regressions already pin.
+
+### Added — T2d-2: the consumer-facing typed execution API (feature `gpu`)
+
+- `gpu::typed::GpuTensor<B>` — a typed, device-resident f32 tensor
+  (owning `GpuBuffer` + row-major layout + `Arc<TensorGpu>`): upload
+  once (`from_host`), read back once (`to_host`), op methods borrow
+  operands and allocate only the output. `TensorGpu::into_shared` makes
+  the executor shareable; its pipeline caches moved behind `RefCell`
+  so every entry takes `&self` (the harness entries keep their
+  behavior; `&mut` callers coerce).
+- `gpu::typed::GpuTensorRef<'a>` — a borrowed operand: a
+  `GpuBufferView` + layout, produced by `GpuTensor::as_ref` or the
+  weight store. Empty tensors are view-less (zero-length storage
+  bindings are invalid); ops settle the empty contracts before
+  binding, returning the CONTRACT VALUES the kernels compute (sum of
+  empty = `0.0`, zero-inner-dim GEMM = zeros, zero-row norms/means =
+  zeros; `max` of empty still rejects) — each pinned against the
+  harness door's dispatched result, bit-for-bit.
+- `gpu::weights::WeightStore` — a Katakuri checkpoint's whole data
+  section as ONE device buffer, entries bound as per-entry views
+  (T2d-1's substrate primitive): `device` (one upload; the
+  `ValidatedCheckpoint` flow) and `pinned` (unified-memory zero-copy,
+  host bytes borrowed through the pin handle), `get(name)` lending a
+  `GpuTensorRef`. Entry offsets are checked against
+  `GpuBackend::storage_offset_alignment` at build (a new trait method
+  — default 4, Vulkan overridden with the device limit; the 5080
+  reports 16) and misaligned entries reject with the entry's name and
+  the limit: the store reports, it does not silently repack.
+- Ops through the typed door: `relu`, `add`/`mul`/`broadcast_div`
+  (broadcast included, stride-mapped), `gather` (indices upload per
+  call by design), `sum`, `max`, `rowwise_l2_norm`, `masked_mean`,
+  `matmul`, `batched_matmul` — every one behind the same four-layer
+  gate as the harness entries.
+- The flagship equivalence: a chained `matmul → relu → sum` through
+  the typed door equals the same chain through the harness door
+  bit-for-bit on the same backend instance; mutation-verified
+  (output-first binding, a 4-byte store-offset shift, and a lying
+  empty-sum contract each kill their test).
+
 ### Fixed — T2c review round 1
 
 - Overflow-class shapes panicked before the zero could matter (r1 P1):

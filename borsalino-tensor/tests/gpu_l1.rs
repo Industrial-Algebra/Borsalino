@@ -105,7 +105,7 @@ fn broadcast_reference(
 #[serial_test::serial]
 fn gpu_broadcast_add_matches_independent_oracle() {
     let Some(g) = gpu() else { return };
-    let mut tg = TensorGpu::new(g);
+    let tg = TensorGpu::new(g);
     let lhs_shape = [2u32, 5, 3, 7];
     let rhs_shape = [3u32, 1]; // right-aligned: 3 pairs with the 3-axis, 1 broadcasts over 7
     let lhs: Vec<f32> = (0..210).map(|i| i as f32 * 0.25 - 25.0).collect();
@@ -125,7 +125,7 @@ fn gpu_broadcast_add_matches_independent_oracle() {
 #[serial_test::serial]
 fn gpu_broadcast_mul_matches_independent_oracle() {
     let Some(g) = gpu() else { return };
-    let mut tg = TensorGpu::new(g);
+    let tg = TensorGpu::new(g);
     let lhs_shape = [1u32, 5];
     let rhs_shape = [4u32, 5];
     let lhs: Vec<f32> = (0..5).map(|i| i as f32 * 0.5 - 1.0).collect();
@@ -150,7 +150,7 @@ fn gpu_broadcast_mul_matches_independent_oracle() {
 #[serial_test::serial]
 fn gpu_broadcast_div_inf_exact_nan_class_finite_ulp() {
     let Some(g) = gpu() else { return };
-    let mut tg = TensorGpu::new(g);
+    let tg = TensorGpu::new(g);
     let lhs_shape = [5u32];
     let _rhs_shape_len = 5usize; // rhs is [5]; the [5]×[5] call below
     let lhs = vec![1.0f32, -1.0, 0.0, f32::NAN, 1e10];
@@ -181,7 +181,7 @@ fn gpu_broadcast_div_inf_exact_nan_class_finite_ulp() {
 #[serial_test::serial]
 fn gpu_equal_shapes_still_elementwise() {
     let Some(g) = gpu() else { return };
-    let mut tg = TensorGpu::new(g);
+    let tg = TensorGpu::new(g);
     let shape = Shape::new(&[37, 53]).expect("fixture");
     let lhs: Vec<f32> = (0..37 * 53).map(|i| i as f32 * 0.125 - 100.0).collect();
     let rhs: Vec<f32> = (0..37 * 53).map(|i| -(i as f32) * 0.0625 + 50.0).collect();
@@ -198,7 +198,7 @@ fn gpu_equal_shapes_still_elementwise() {
 #[serial_test::serial]
 fn gpu_incompatible_broadcast_still_rejects() {
     let Some(g) = gpu() else { return };
-    let mut tg = TensorGpu::new(g);
+    let tg = TensorGpu::new(g);
     let ls = Shape::new(&[2]).expect("fixture");
     let rs = Shape::new(&[3]).expect("fixture");
     match tg.execute_binary::<Add>(&[1.0, 2.0], &[1.0, 2.0, 3.0], 3, &[&ls, &rs]) {
@@ -213,7 +213,7 @@ fn gpu_incompatible_broadcast_still_rejects() {
 #[serial_test::serial]
 fn gpu_broadcast_is_repeat_dispatch_deterministic() {
     let Some(g) = gpu() else { return };
-    let mut tg = TensorGpu::new(g);
+    let tg = TensorGpu::new(g);
     let lhs_shape = [2u32, 5, 3, 7];
     let rhs_shape = [3u32, 1];
     let lhs: Vec<f32> = (0..210).map(|i| i as f32 * 0.25 - 25.0).collect();
@@ -241,7 +241,7 @@ fn gpu_broadcast_is_repeat_dispatch_deterministic() {
 #[serial_test::serial]
 fn gpu_sum_matches_sequential_oracle() {
     let Some(g) = gpu() else { return };
-    let mut tg = TensorGpu::new(g);
+    let tg = TensorGpu::new(g);
     let n = 999;
     let values: Vec<f32> = (0..n).map(|i| (i as f32 * 0.7).sin() * 3.0).collect();
     let shape = Shape::new(&[n as u32]).expect("fixture");
@@ -260,7 +260,7 @@ fn gpu_sum_matches_sequential_oracle() {
 #[serial_test::serial]
 fn gpu_sum_of_empty_input_is_zero() {
     let Some(g) = gpu() else { return };
-    let mut tg = TensorGpu::new(g);
+    let tg = TensorGpu::new(g);
     let shape = Shape::new(&[0]).expect("fixture");
     let got = tg.execute_sum(&[], &shape).expect("dispatch");
     assert_eq!(got.len(), 1);
@@ -274,7 +274,7 @@ fn gpu_sum_of_empty_input_is_zero() {
 #[serial_test::serial]
 fn gpu_max_matches_strict_scan_oracle() {
     let Some(g) = gpu() else { return };
-    let mut tg = TensorGpu::new(g);
+    let tg = TensorGpu::new(g);
     let values = vec![3.0f32, -7.5, 3.0, 1e-30, 3.0, -0.0, 2.99];
     let shape = Shape::new(&[values.len() as u32]).expect("fixture");
     let got = tg.execute_max(&values, &shape).expect("dispatch");
@@ -294,7 +294,7 @@ fn gpu_max_matches_strict_scan_oracle() {
 #[serial_test::serial]
 fn gpu_max_of_empty_input_rejects() {
     let Some(g) = gpu() else { return };
-    let mut tg = TensorGpu::new(g);
+    let tg = TensorGpu::new(g);
     let shape = Shape::new(&[0]).expect("fixture");
     match tg.execute_max(&[], &shape) {
         Err(TensorError::EmptyReduction { op }) => assert_eq!(op, "max"),
@@ -309,7 +309,7 @@ fn gpu_max_of_empty_input_rejects() {
 #[serial_test::serial]
 fn gpu_rowwise_l2_norm_matches_oracle() {
     let Some(g) = gpu() else { return };
-    let mut tg = TensorGpu::new(g);
+    let tg = TensorGpu::new(g);
     let (rows, cols) = (37u32, 53u32);
     let values: Vec<f32> = (0..rows * cols)
         .map(|i| ((i * 7) % 211) as f32 * 0.05 - 5.0)
@@ -344,7 +344,7 @@ fn gpu_rowwise_l2_norm_matches_oracle() {
 #[serial_test::serial]
 fn gpu_rowwise_l2_norm_zero_rows_is_empty() {
     let Some(g) = gpu() else { return };
-    let mut tg = TensorGpu::new(g);
+    let tg = TensorGpu::new(g);
     let shape = Shape::new(&[0, 4]).expect("fixture");
     let got = tg.execute_rowwise_l2_norm(&[], &shape).expect("dispatch");
     assert!(got.is_empty());
@@ -358,7 +358,7 @@ fn gpu_rowwise_l2_norm_zero_rows_is_empty() {
 #[serial_test::serial]
 fn gpu_masked_mean_matches_oracle_including_zero_rows() {
     let Some(g) = gpu() else { return };
-    let mut tg = TensorGpu::new(g);
+    let tg = TensorGpu::new(g);
     let (batch, tokens, width) = (5u32, 7u32, 11u32);
     let values: Vec<f32> = (0..batch * tokens * width)
         .map(|i| ((i * 13) % 191) as f32 * 0.1 - 9.0)
@@ -421,7 +421,7 @@ fn gpu_masked_mean_matches_oracle_including_zero_rows() {
 #[serial_test::serial]
 fn gpu_reductions_are_repeat_dispatch_deterministic() {
     let Some(g) = gpu() else { return };
-    let mut tg = TensorGpu::new(g);
+    let tg = TensorGpu::new(g);
     let values: Vec<f32> = (0..257)
         .map(|i| ((i * 31) % 101) as f32 * 0.25 - 12.0)
         .collect();
@@ -465,23 +465,23 @@ fn gpu_reductions_are_repeat_dispatch_deterministic() {
 #[serial_test::serial]
 fn gpu_reduction_pipelines_cache() {
     let Some(g) = gpu() else { return };
-    let mut tg = TensorGpu::new(g);
+    let tg = TensorGpu::new(g);
     let values: Vec<f32> = (0..64).map(|i| i as f32 * 0.1).collect();
     let shape = Shape::new(&[64]).expect("fixture");
     let _ = tg.execute_sum(&values, &shape).expect("warm");
-    assert!(tg.pipelines().contains_key("sum"));
+    assert!(tg.pipeline_names().contains(&"sum"));
     let _ = tg.execute_max(&values, &shape).expect("warm");
-    assert!(tg.pipelines().contains_key("max"));
+    assert!(tg.pipeline_names().contains(&"max"));
     let mat_shape = Shape::new(&[8, 8]).expect("fixture");
     let mat: Vec<f32> = (0..64).map(|i| i as f32).collect();
     let _ = tg.execute_rowwise_l2_norm(&mat, &mat_shape).expect("warm");
-    assert!(tg.pipelines().contains_key("rowwise_l2_norm"));
+    assert!(tg.pipeline_names().contains(&"rowwise_l2_norm"));
     let vs = Shape::new(&[2, 4, 3]).expect("fixture");
     let ms = Shape::new(&[2, 4]).expect("fixture");
     let _ = tg
         .execute_masked_mean(&[1.0; 24], &[1.0; 8], &[&vs, &ms])
         .expect("warm");
-    assert!(tg.pipelines().contains_key("masked_mean"));
+    assert!(tg.pipeline_names().contains(&"masked_mean"));
 }
 
 /// A backend whose every call fails — the guards under test run BEFORE
@@ -552,7 +552,7 @@ impl borsalino::GpuBackend for ErrBackend {
 #[test]
 #[serial_test::serial]
 fn gpu_reduction_entries_reject_malformed_shapes_without_panicking() {
-    let mut tg = TensorGpu::new(ErrBackend);
+    let tg = TensorGpu::new(ErrBackend);
     let rank2 = Shape::new(&[1, 1]).expect("fixture");
 
     // masked_mean: empty shape list.

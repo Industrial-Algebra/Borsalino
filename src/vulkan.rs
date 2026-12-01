@@ -625,6 +625,10 @@ impl VulkanBackend {
 }
 
 impl GpuBackend for VulkanBackend {
+    fn storage_offset_alignment(&self) -> u64 {
+        self.storage_offset_alignment
+    }
+
     fn init() -> Result<Self> {
         Self::init_with_strategy(MemoryStrategy::Auto)
     }

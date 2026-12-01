@@ -76,7 +76,7 @@ fn adversarial_normal(n: usize) -> Vec<f32> {
 #[serial_test::serial]
 fn gpu_relu_matches_cpu_oracle_bit_exactly() {
     let Some(g) = gpu() else { return };
-    let mut tg = TensorGpu::new(g);
+    let tg = TensorGpu::new(g);
     let n = 1027; // non-power-of-2: partial last workgroup
     let input = adversarial_normal(n);
     let shape = Shape::new(&[n as u32]).expect("fixture");
@@ -95,7 +95,7 @@ fn gpu_relu_matches_cpu_oracle_bit_exactly() {
 #[serial_test::serial]
 fn gpu_add_matches_cpu_oracle_bit_exactly() {
     let Some(g) = gpu() else { return };
-    let mut tg = TensorGpu::new(g);
+    let tg = TensorGpu::new(g);
     let n = 1027;
     let lhs = adversarial_normal(n);
     // rhs is GENUINELY class-shifted by one position (classes[(i+1)%11]
@@ -145,7 +145,7 @@ fn gpu_add_matches_cpu_oracle_bit_exactly() {
 #[serial_test::serial]
 fn gpu_mul_matches_cpu_oracle_bit_exactly() {
     let Some(g) = gpu() else { return };
-    let mut tg = TensorGpu::new(g);
+    let tg = TensorGpu::new(g);
     let n = 999;
     let lhs = adversarial_normal(n);
     // rhs is exactly ±1.0: identity / sign-flip. Products are then
@@ -166,7 +166,7 @@ fn gpu_mul_matches_cpu_oracle_bit_exactly() {
 #[serial_test::serial]
 fn gpu_transpose_matches_cpu_oracle_bit_exactly() {
     let Some(g) = gpu() else { return };
-    let mut tg = TensorGpu::new(g);
+    let tg = TensorGpu::new(g);
     let (rows, cols) = (37u32, 53u32); // non-square, non-power-of-2
     let input = adversarial_normal((rows * cols) as usize);
     let in_shape = Shape::new(&[rows, cols]).expect("fixture");
@@ -191,7 +191,7 @@ fn gpu_transpose_matches_cpu_oracle_bit_exactly() {
 #[serial_test::serial]
 fn gpu_subnormal_flush_rule_is_sign_preserving_and_daz() {
     let Some(g) = gpu() else { return };
-    let mut tg = TensorGpu::new(g);
+    let tg = TensorGpu::new(g);
     let sub = f32::from_bits(1); // smallest positive subnormal
     let neg_sub = -sub;
     let shape = Shape::new(&[3]).expect("fixture");
@@ -297,7 +297,7 @@ fn gpu_subnormal_flush_rule_is_sign_preserving_and_daz() {
 #[serial_test::serial]
 fn gpu_gather_matches_cpu_oracle_and_rejects_bad_indices() {
     let Some(g) = gpu() else { return };
-    let mut tg = TensorGpu::new(g);
+    let tg = TensorGpu::new(g);
     let (vocab, dim) = (37u32, 11u32);
     let table: Vec<f32> = (0..vocab * dim).map(|i| i as f32 * 0.25 - 40.0).collect();
     let indices: Vec<u32> = vec![0, 36, 5, 0, 19, 36, 36, 5];
@@ -346,7 +346,7 @@ fn gpu_gather_matches_cpu_oracle_and_rejects_bad_indices() {
 #[serial_test::serial]
 fn gpu_executor_gates_malformed_calls() {
     let Some(g) = gpu() else { return };
-    let mut tg = TensorGpu::new(g);
+    let tg = TensorGpu::new(g);
     let shape = Shape::new(&[8]).expect("fixture");
     let input = vec![1.0f32; 8];
 
@@ -367,7 +367,7 @@ fn gpu_executor_gates_malformed_calls() {
 #[serial_test::serial]
 fn gpu_executor_rejects_arity_and_dtype_bypass() {
     let Some(g) = gpu() else { return };
-    let mut tg = TensorGpu::new(g);
+    let tg = TensorGpu::new(g);
     let shape = Shape::new(&[8]).expect("fixture");
     let input = vec![1.0f32; 8];
 
@@ -415,7 +415,7 @@ fn gpu_executor_rejects_arity_and_dtype_bypass() {
 #[serial_test::serial]
 fn gpu_executor_broadcast_path_executes() {
     let Some(g) = gpu() else { return };
-    let mut tg = TensorGpu::new(g);
+    let tg = TensorGpu::new(g);
     let n = Shape::new(&[8]).expect("fixture");
     let one = Shape::new(&[1]).expect("fixture");
     let lhs: Vec<f32> = (0..8).map(|i| i as f32 * 0.5).collect();
@@ -431,7 +431,7 @@ fn gpu_executor_broadcast_path_executes() {
 #[serial_test::serial]
 fn gpu_kernels_are_repeat_dispatch_deterministic() {
     let Some(g) = gpu() else { return };
-    let mut tg = TensorGpu::new(g);
+    let tg = TensorGpu::new(g);
     let n = 1027;
     let input = adversarial_normal(n);
     let shape = Shape::new(&[n as u32]).expect("fixture");
@@ -453,12 +453,12 @@ fn gpu_kernels_are_repeat_dispatch_deterministic() {
 #[serial_test::serial]
 fn gpu_pipeline_cache_reuses_compiled_kernels() {
     let Some(g) = gpu() else { return };
-    let mut tg = TensorGpu::new(g);
+    let tg = TensorGpu::new(g);
     let n = 64;
     let input = adversarial_normal(n);
     let shape = Shape::new(&[n as u32]).expect("fixture");
     let a = tg.execute_unary::<Relu>(&input, n, &[&shape]).expect("d1");
     let b = tg.execute_unary::<Relu>(&input, n, &[&shape]).expect("d2");
     assert_eq!(bits(&a), bits(&b));
-    assert_eq!(tg.pipelines().len(), 1, "one op, one cached pipeline");
+    assert_eq!(tg.pipeline_names().len(), 1, "one op, one cached pipeline");
 }
