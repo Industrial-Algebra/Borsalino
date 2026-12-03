@@ -1428,6 +1428,141 @@ fn k(@builtin(global_invocation_id) gid: vec3<u32>) {
         // Normal destruction — see add_one_kernel.
     }
 
+    // ── View-binding runtime tests (T2d-1's deferred Metal
+    // verification — written when the self-hosted Apple Silicon runner
+    // returned; these run only where a Metal device exists, and the CI
+    // mac job sets BORSALINO_REQUIRE_METAL so they can never silently
+    // skip there) ─────────────────────────────────────────────────
+
+    /// Guarded copy kernel: each thread copies its index when in range,
+    /// so the copy is bounded by the SOURCE VIEW's shader-visible
+    /// arrayLength — making the sizes constant load-bearing.
+    const VIEW_COPY_KERNEL: &str = r#"
+@group(0) @binding(0) var<storage, read_write> src: array<f32>;
+@group(0) @binding(1) var<storage, read_write> dst: array<f32>;
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+    let i = id.x;
+    if (i < arrayLength(&src)) { dst[i] = src[i]; }
+}
+"#;
+
+    /// A view at an element offset reads exactly its own bytes: the
+    /// copy kernel through `[view, whole_view]` yields the parent's
+    /// elements at the view's offset, and nothing else. On Metal the
+    /// offset and the view's length are SEPARATE `setBuffer` args —
+    /// a swap of the two reads from the wrong place (this offset is
+    /// 32 bytes while the length is 64, so a length-as-offset binding
+    /// would copy bytes starting at element 16, not 8).
+    #[test]
+    #[serial_test::serial]
+    fn view_dispatch_reads_offset_bytes() {
+        let Some(backend) = test_device() else { return };
+        let pipeline = backend.compile("main", VIEW_COPY_KERNEL).unwrap();
+        let data: Vec<f32> = (0..64).map(|i| i as f32).collect();
+        let src = backend.create_buffer(&data).unwrap();
+
+        // 8 elements = 32 bytes: a multiple of Metal's 4-byte floor, so
+        // the binding is legal; distinct from the view's byte length.
+        let offset = 8;
+        let len = 16;
+
+        let dst = backend.create_buffer_uninit::<f32>(len).unwrap();
+        let views = [src.view(offset, len).unwrap(), dst.whole_view().unwrap()];
+        backend.dispatch_v(&pipeline, &views, (1, 1, 1)).unwrap();
+
+        let got: Vec<f32> = backend.read_buffer(&dst).unwrap();
+        assert_eq!(got, data[offset..offset + len]);
+    }
+
+    /// `whole_view` dispatch is bit-identical to plain `dispatch` — the
+    /// view door must not change what the whole-buffer door produced.
+    #[test]
+    #[serial_test::serial]
+    fn whole_view_dispatch_matches_plain_dispatch() {
+        let Some(backend) = test_device() else { return };
+        let pipeline = backend.compile("main", VIEW_COPY_KERNEL).unwrap();
+        let data: Vec<f32> = (0..64).map(|i| i as f32 + 0.5).collect();
+        let src = backend.create_buffer(&data).unwrap();
+
+        let dst_plain = backend.create_buffer_uninit::<f32>(64).unwrap();
+        backend
+            .dispatch(&pipeline, &[&src, &dst_plain], (1, 1, 1))
+            .unwrap();
+
+        let dst_view = backend.create_buffer_uninit::<f32>(64).unwrap();
+        let views = [src.whole_view().unwrap(), dst_view.whole_view().unwrap()];
+        backend.dispatch_v(&pipeline, &views, (1, 1, 1)).unwrap();
+
+        let plain: Vec<f32> = backend.read_buffer(&dst_plain).unwrap();
+        let via_view: Vec<f32> = backend.read_buffer(&dst_view).unwrap();
+        assert_eq!(plain, via_view);
+        assert_eq!(plain, data);
+    }
+
+    /// The shader-visible runtime-array length of a view binding is
+    /// the VIEW's span, not the parent buffer's allocation: on Metal
+    /// the length is reported through naga's `_mslBufferSizes` constant,
+    /// which the backend fills with each VIEW's byte length. (The
+    /// original r1 P1 bound the view LENGTH as the setBuffer OFFSET —
+    /// this pins the length's actual destination.)
+    #[test]
+    #[serial_test::serial]
+    fn view_binding_array_length_reports_view_span() {
+        let Some(backend) = test_device() else { return };
+        let kernel = r#"
+@group(0) @binding(0) var<storage, read_write> src: array<f32>;
+@group(0) @binding(1) var<storage, read_write> dst: array<f32>;
+@compute @workgroup_size(1)
+fn main() { dst[0] = f32(arrayLength(&src)); }
+"#;
+        let pipeline = backend.compile("main", kernel).unwrap();
+        let data: Vec<f32> = vec![0.0; 64];
+        let src = backend.create_buffer(&data).unwrap();
+
+        // 4 elements in, 16 long: distinct from the parent's 64.
+        let view_len = 16;
+        let dst = backend.create_buffer_uninit::<f32>(1).unwrap();
+        let views = [src.view(4, view_len).unwrap(), dst.whole_view().unwrap()];
+        backend.dispatch_v(&pipeline, &views, (1, 1, 1)).unwrap();
+
+        let got: Vec<f32> = backend.read_buffer(&dst).unwrap();
+        assert_eq!(got, vec![view_len as f32]);
+    }
+
+    /// A `u8` buffer mints 1-byte-aligned view offsets — element
+    /// alignment is NOT device alignment. Metal's storage-buffer
+    /// binding offset floor is the documented 4 bytes (there is no
+    /// queryable limit), so a 1-byte offset must reject at dispatch,
+    /// naming the floor. Element-aligned f32 views are always
+    /// 4-byte-aligned and so can never fire this gate — the u8 path is
+    /// the only reachable rejection, which is why it gets the test.
+    /// (Span validation — zero-length, past-end — lives in the
+    /// substrate's `GpuBuffer::view` and is pinned backend-free in
+    /// borsalino's lib tests, so it is not re-mirrored here.)
+    #[test]
+    #[serial_test::serial]
+    fn view_u8_offset_alignment_rejects() {
+        let Some(backend) = test_device() else { return };
+        let pipeline = backend.compile("main", VIEW_COPY_KERNEL).unwrap();
+
+        // u8 source, f32 output for the kernel's second binding.
+        let src = backend.create_buffer(&[0u8; 64]).unwrap();
+        let dst = backend.create_buffer_uninit::<f32>(1).unwrap();
+        let misaligned = src.view(1, 4).unwrap(); // offset 1 byte
+        let views = [misaligned, dst.whole_view().unwrap()];
+        let err = backend
+            .dispatch_v(&pipeline, &views, (1, 1, 1))
+            .expect_err("1-byte-aligned u8 view offset must reject");
+        let GpuError::InvalidBinding { message } = &err else {
+            panic!("expected InvalidBinding, got {err:?}");
+        };
+        assert!(
+            message.contains("alignment"),
+            "error must name the alignment floor, got: {message}"
+        );
+    }
+
     /// Regression (P2 review finding): an async `Pulse` must survive an
     /// autorelease-pool drain after `dispatch_async`. The command buffer
     /// escapes the pool via its explicit retain; the epoch tracker is a

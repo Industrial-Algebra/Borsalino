@@ -4,6 +4,22 @@ All notable changes to Borsalino are documented in this file.
 
 ## [Unreleased]
 
+### Added — Metal view-binding runtime tests (T2d-1's deferred
+verification)
+
+- Four device-gated tests in the Metal backend mirroring the Vulkan
+  view suite, written now that the self-hosted Apple Silicon runner is
+  back: a view at an element offset reads exactly its own bytes
+  (offset and length are separate `setBuffer` args — a swap reads from
+  the wrong place), `whole_view` dispatch is bit-identical to plain
+  `dispatch`, `arrayLength` reports the VIEW's span through the
+  `_mslBufferSizes` constant (not the parent allocation), and a
+  1-byte-aligned `u8` view offset rejects at dispatch naming Metal's
+  4-byte floor. These run on the CI mac job (which sets
+  `BORSALINO_REQUIRE_METAL`, so they can never silently skip there);
+  span validation stays pinned backend-free in the lib tests, where it
+  already covers both backends.
+
 ### Added — `GpuBackend::storage_offset_alignment` (additive, T2d-2)
 
 - The backend's storage-buffer offset alignment floor as a trait
