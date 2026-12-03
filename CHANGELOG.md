@@ -4,6 +4,22 @@ All notable changes to Borsalino are documented in this file.
 
 ## [Unreleased]
 
+### Fixed — WGSL entry points named `main` failed on Metal
+
+- The Metal compile path looked up the pipeline function by the
+  REQUESTED entry-point name, but naga renames entry points that
+  collide with MSL reserved words — `main` is forbidden by the Metal
+  Shading Language Specification (section 1.4.4), so `fn main`
+  (accepted by the Vulkan door, and the most natural WGSL name)
+  emitted as `main_` and the lookup failed with a confusing
+  "function 'main' not found in compiled library". The compile path
+  now resolves the EMITTED name from naga's translation info and
+  looks that up (un-renamed names are unaffected: emitted ==
+  requested). The MSL disk-cache header carries the emitted name
+  (pre-entry-field caches parse as before; they predate the rename
+  handling, where emitted == requested). Found by the first mac CI
+  run of the view tests below, which use a `fn main` kernel.
+
 ### Added — Metal view-binding runtime tests (T2d-1's deferred
 verification)
 
