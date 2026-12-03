@@ -144,11 +144,13 @@ fn make_sizes_header(sizes_bindings: &[u32], entry_name: &str) -> String {
 
 /// Split a cached MSL into `(sizes_bindings, emitted_entry_name, body)`.
 /// The entry name is the name naga EMITTED (which can differ from the
-/// one the caller requested — see `emitted_entry_name`); caches written
-/// before the entry field existed return `None` for it, and the caller
-/// falls back to the requested name (those caches predate the rename
-/// handling, so emitted == requested there). Returns `None` when the
-/// header is absent or malformed (cache miss).
+/// one the caller requested — see `emitted_entry_name`). A header
+/// WITHOUT the entry field is legacy: it carries no trustworthy name,
+/// and the caller treats it as a cache MISS (recompile and rewrite) —
+/// the pre-fix compile wrote caches before the failing lookup, so
+/// legacy residue can hold a renamed kernel under the requested name.
+/// Returns `None` when the header is absent or malformed (cache
+/// miss).
 fn split_sizes_header(cached: &str) -> Option<(Vec<u32>, Option<&str>, &str)> {
     let first_line_end = cached.find('\n')?;
     let (first, rest) = cached.split_at(first_line_end);
@@ -1700,7 +1702,20 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
         let tmp = std::env::temp_dir().join("borsalino_legacy_cache_test");
         let _ = std::fs::remove_dir_all(&tmp);
         let _ = std::fs::create_dir_all(&tmp);
-        let prior = std::env::var("XDG_CACHE_HOME").ok();
+        // A drop guard restores the variable even if an assertion below
+        // panics — a leaked override would poison every later serial
+        // test's cache path (r2 P3). `var_os`, not `var`: an env var
+        // set to non-UTF-8 bytes is still restorable as OsString.
+        struct RestoreEnv(Option<std::ffi::OsString>);
+        impl Drop for RestoreEnv {
+            fn drop(&mut self) {
+                match self.0.take() {
+                    Some(v) => unsafe { std::env::set_var("XDG_CACHE_HOME", v) },
+                    None => unsafe { std::env::remove_var("XDG_CACHE_HOME") },
+                }
+            }
+        }
+        let _guard = RestoreEnv(std::env::var_os("XDG_CACHE_HOME"));
         unsafe { std::env::set_var("XDG_CACHE_HOME", &tmp) };
 
         // Stage the pre-fix residue: translate (the rename happens —
@@ -1750,11 +1765,8 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
             "emitted name must be naga's rename, not 'main'"
         );
 
-        // Restore the environment for the other serial device tests.
-        match prior {
-            Some(v) => unsafe { std::env::set_var("XDG_CACHE_HOME", v) },
-            None => unsafe { std::env::remove_var("XDG_CACHE_HOME") },
-        }
+        // The env guard (above) restores XDG_CACHE_HOME on scope exit,
+        // panic or not.
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
