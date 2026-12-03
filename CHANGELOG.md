@@ -15,10 +15,18 @@ All notable changes to Borsalino are documented in this file.
   "function 'main' not found in compiled library". The compile path
   now resolves the EMITTED name from naga's translation info and
   looks that up (un-renamed names are unaffected: emitted ==
-  requested). The MSL disk-cache header carries the emitted name
-  (pre-entry-field caches parse as before; they predate the rename
-  handling, where emitted == requested). Found by the first mac CI
-  run of the view tests below, which use a `fn main` kernel.
+  requested). An entry point whose translation failed surfaces its
+  error instead of falling back to the requested name — a module can
+  contain entries named `main` AND `main_`, where the rename of
+  `main` emits `main_`, and the fallback would look up a kernel
+  belonging to the other entry point. The MSL disk-cache header
+  carries the emitted name, and legacy headers (pre-entry-field)
+  are treated as cache MISSES: the pre-fix compile wrote the cache
+  before the failing lookup, so failed `fn main` compiles left
+  legacy-header residue whose body holds the renamed kernel —
+  loading it with the requested name would keep failing forever.
+  Found by the first mac CI run of the view tests below, which use
+  a `fn main` kernel.
 
 ### Added — Metal view-binding runtime tests (T2d-1's deferred
 verification)

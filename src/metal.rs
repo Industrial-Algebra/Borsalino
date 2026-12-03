@@ -176,21 +176,28 @@ fn split_sizes_header(cached: &str) -> Option<(Vec<u32>, Option<&str>, &str)> {
 /// `fn main` (accepted by the Vulkan door, the most natural WGSL name)
 /// compiles to a differently-named MSL kernel. The translation info
 /// carries the emitted names, index-aligned with the module's entry
-/// points; unknown or untranslated entries fall back to the requested
-/// name (the library lookup then fails with the established error).
+/// points.
+///
+/// An entry point whose translation FAILED returns the `EntryPointError`
+/// rather than falling back to the requested name (r1 P1): a module can
+/// legitimately contain entries named, say, `main` AND `main_`, in which
+/// case the rename of `main` emits `main_` — a name that EXISTS in the
+/// library but belongs to the WRONG kernel. Falling back to the
+/// requested name in that case could silently bind another entry's
+/// kernel; surfacing the error names the actual problem. Entry points
+/// not present in the module keep the requested name (the library
+/// lookup then fails with the established not-found error).
 fn emitted_entry_name(
     module: &naga::Module,
     translation: &msl::TranslationInfo,
     requested: &str,
-) -> String {
+) -> Option<std::result::Result<String, msl::EntryPointError>> {
     module
         .entry_points
         .iter()
         .position(|ep| ep.name == requested)
         .and_then(|idx| translation.entry_point_names.get(idx))
-        .and_then(|name| name.as_ref().ok())
-        .cloned()
-        .unwrap_or_else(|| requested.to_string())
+        .map(|name| name.clone())
 }
 
 /// Binding numbers of module globals carrying runtime-sized arrays, in
@@ -599,8 +606,22 @@ impl GpuBackend for MetalBackend {
 
         // naga may have renamed the entry point (MSL reserves `main`,
         // section 1.4.4) — the library contains the EMITTED name, so that
-        // is what must be looked up (and cached).
-        let emitted_entry = emitted_entry_name(&module, &translation, entry_point);
+        // is what must be looked up (and cached). A failed translation
+        // for the requested entry point is an error, not a fallback; an
+        // entry point absent from the module keeps the requested name
+        // (the library lookup then fails with the established error).
+        let emitted_entry = match emitted_entry_name(&module, &translation, entry_point) {
+            None => entry_point.to_string(),
+            Some(Err(e)) => {
+                return Err(GpuError::CompileFailed {
+                    entry: entry_point.into(),
+                    message: format!(
+                        "entry point '{entry_point}' cannot be translated to MSL: {e}"
+                    ),
+                });
+            }
+            Some(Ok(name)) => name,
+        };
 
         // The naga buffer-sizes layout must be captured before MSL
         // emission (it is a property of the module, and the dispatch
@@ -1088,12 +1109,22 @@ impl GpuBackend for MetalBackend {
             // The first line must carry the sizes header (see
             // `SIZES_HEADER_PREFIX`) — caches without it predate
             // arrayLength support and are treated as misses.
-            if let Some((sizes_bindings, emitted, body)) = split_sizes_header(&cached_msl) {
+            //
+            // A header WITHOUT the emitted-entry field is ALSO a miss
+            // (r1 P1): the pre-fix compile wrote the cache BEFORE the
+            // function lookup failed, so a failed `fn main` compile
+            // left a legacy-header cache whose body holds the renamed
+            // kernel — loading it with the requested name would keep
+            // failing forever. A miss recompiles and REWRITES the
+            // cache in the current format.
+            if let Some((sizes_bindings, Some(emitted), body)) = split_sizes_header(&cached_msl) {
                 if !body.is_empty() {
-                    // Pre-entry-field caches predate the rename
-                    // handling: emitted == requested there.
-                    let emitted = emitted.unwrap_or(entry_point).to_string();
-                    return self.compile_msl(entry_point, body, sizes_bindings, &emitted);
+                    return self.compile_msl(
+                        entry_point,
+                        body,
+                        sizes_bindings,
+                        &emitted.to_string(),
+                    );
                 }
             }
         }
@@ -1423,7 +1454,9 @@ fn k(@builtin(global_invocation_id) gid: vec3<u32>) {
             let (source, translation) =
                 msl::write_string(&module, &info, &msl_opts, &msl::PipelineOptions::default())
                     .unwrap();
-            let emitted = emitted_entry_name(&module, &translation, entry);
+            let Some(Ok(emitted)) = emitted_entry_name(&module, &translation, entry) else {
+                panic!("entry point '{entry}' must resolve to an emitted name");
+            };
             if expect_rename {
                 assert_ne!(emitted, "main", "naga must rename the MSL-reserved 'main'");
                 assert!(
@@ -1434,15 +1467,92 @@ fn k(@builtin(global_invocation_id) gid: vec3<u32>) {
                 assert_eq!(emitted, "add_one");
             }
         }
-        // Unknown entry points fall back to the requested name (the
-        // library lookup fails with the established error).
+        // Unknown entry points resolve to None — the caller keeps the
+        // requested name and the library lookup fails with the
+        // established error.
         let wgsl = "@compute @workgroup_size(64)\nfn real(@builtin(global_invocation_id) id: vec3<u32>) {}";
         let module = naga::front::wgsl::parse_str(wgsl).unwrap();
         let mut validator = Validator::new(ValidationFlags::all(), Capabilities::all());
         let info = validator.validate(&module).unwrap();
         let (.., translation) =
             msl::write_string(&module, &info, &Default::default(), &Default::default()).unwrap();
-        assert_eq!(emitted_entry_name(&module, &translation, "nope"), "nope");
+        assert_eq!(emitted_entry_name(&module, &translation, "nope"), None);
+
+        // r1 P1 regression: a module with BOTH `main` and `main_` entry
+        // points. Two sub-cases, both modeled on the reviewer's
+        // reproduction:
+        //
+        // (a) BARE entry points (no bindings): both translate fine and
+        // the namer keeps the emitted names UNIQUE — `main` renames to
+        // `main_`, so `main_` must rename to something else (`main_1`).
+        // Each entry resolves to its OWN emitted name.
+        let wgsl = "@compute @workgroup_size(64)\nfn main(@builtin(global_invocation_id) id: vec3<u32>) {}\n@compute @workgroup_size(64)\nfn main_(@builtin(global_invocation_id) id: vec3<u32>) {}";
+        let module = naga::front::wgsl::parse_str(wgsl).unwrap();
+        let mut validator = Validator::new(ValidationFlags::all(), Capabilities::all());
+        let info = validator.validate(&module).unwrap();
+        let (.., translation) =
+            msl::write_string(&module, &info, &Default::default(), &Default::default()).unwrap();
+        let Some(Ok(a)) = emitted_entry_name(&module, &translation, "main") else {
+            panic!("bare 'main' must resolve");
+        };
+        let Some(Ok(b)) = emitted_entry_name(&module, &translation, "main_") else {
+            panic!("bare 'main_' must resolve");
+        };
+        assert_ne!(a, b, "emitted names must be unique: {a:?} vs {b:?}");
+        assert_eq!(a, "main_", "the rename of 'main' takes 'main_'");
+        assert_eq!(b, "main_1", "'main_' is displaced to 'main_1'");
+
+        // (b) BOUND entry points, borsalino's option shape
+        // (`fake_missing_bindings: false` — the default is TRUE, which
+        // fakes targets for missing bindings and resolves everything):
+        // per-entry resources for `main` ONLY, so `main_`'s translation
+        // FAILS (its sizes-buffer resolution misses) — the resolver must
+        // SURFACE the error, never fall back to the requested name. The
+        // fallback would look up `main_`, a name that EXISTS in the
+        // library (emitted for `main`) and would silently bind the
+        // WRONG kernel.
+        let wgsl = "@group(0) @binding(0) var<storage, read_write> buf: array<f32>;\n@compute @workgroup_size(64)\nfn main(@builtin(global_invocation_id) id: vec3<u32>) { if (id.x >= arrayLength(&buf)) { return; } buf[id.x] = 0.0; }\n@compute @workgroup_size(64)\nfn main_(@builtin(global_invocation_id) id: vec3<u32>) { if (id.x >= arrayLength(&buf)) { return; } buf[id.x] = 1.0; }";
+        let module = naga::front::wgsl::parse_str(wgsl).unwrap();
+        let info = validator.validate(&module).unwrap();
+        let mut msl_opts = msl::Options {
+            fake_missing_bindings: false,
+            ..Default::default()
+        };
+        let mut map = msl::BindingMap::new();
+        map.insert(
+            naga::ResourceBinding {
+                group: 0,
+                binding: 0,
+            },
+            msl::BindTarget {
+                buffer: Some(0),
+                texture: None,
+                sampler: None,
+                external_texture: None,
+                mutable: true,
+            },
+        );
+        msl_opts.per_entry_point_map.insert(
+            "main".into(),
+            msl::EntryPointResources {
+                resources: map,
+                push_constant_buffer: None,
+                sizes_buffer: Some(30),
+            },
+        );
+        let (.., translation) =
+            msl::write_string(&module, &info, &msl_opts, &msl::PipelineOptions::default()).unwrap();
+        let resolved = emitted_entry_name(&module, &translation, "main_");
+        assert!(
+            matches!(resolved, Some(Err(_))),
+            "a failed translation must surface its error, not fall back (got {resolved:?})"
+        );
+        // And the entry whose resources ARE present resolves fine —
+        // to the name the rename chose, NOT to `main_`'s own.
+        let Some(Ok(a)) = emitted_entry_name(&module, &translation, "main") else {
+            panic!("resourced 'main' must resolve");
+        };
+        assert_eq!(a, "main_", "the rename of 'main' takes 'main_'");
     }
 
     /// Acquire a device for tests: skip politely on machines without one,
@@ -1561,6 +1671,92 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     if (i < arrayLength(&src)) { dst[i] = src[i]; }
 }
 "#;
+
+    /// r1 P1 regression: a legacy-format cache (sizes header WITHOUT the
+    /// emitted-entry field) must be treated as a MISS. The pre-fix
+    /// compile wrote the cache BEFORE the function lookup failed, so a
+    /// failed `fn main` compile left exactly such a file — body holding
+    /// the renamed `main_` kernel, header unable to name it. Loading it
+    /// with the requested name would fail forever ("cache retains the
+    /// bug"); a miss recompiles and rewrites the cache in the current
+    /// format. This test stages the stale state, then proves
+    /// `compile_cached` recovers.
+    #[test]
+    #[serial_test::serial]
+    fn legacy_cache_is_a_miss_not_a_stuck_error() {
+        let Some(backend) = test_device() else { return };
+        let wgsl = r#"
+@group(0) @binding(0) var<storage, read> input: array<f32>;
+@group(0) @binding(1) var<storage, read_write> output: array<f32>;
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+    if (id.x >= arrayLength(&input)) { return; }
+    output[id.x] = input[id.x] + 2.0;
+}
+"#;
+        // Redirect the cache to a temp dir so this test cannot disturb
+        // (or be disturbed by) any real cache. Restored before the
+        // serial lock is released.
+        let tmp = std::env::temp_dir().join("borsalino_legacy_cache_test");
+        let _ = std::fs::remove_dir_all(&tmp);
+        let _ = std::fs::create_dir_all(&tmp);
+        let prior = std::env::var("XDG_CACHE_HOME").ok();
+        unsafe { std::env::set_var("XDG_CACHE_HOME", &tmp) };
+
+        // Stage the pre-fix residue: translate (the rename happens —
+        // the body holds `main_`), write the LEGACY header (no entry
+        // field) at the exact path compile_cached will look for.
+        let module = naga::front::wgsl::parse_str(wgsl).unwrap();
+        let mut validator = Validator::new(ValidationFlags::all(), Capabilities::all());
+        let info = validator.validate(&module).unwrap();
+        let mut msl_opts = msl::Options::default();
+        msl_opts
+            .per_entry_point_map
+            .insert("main".into(), msl::EntryPointResources::default());
+        let (msl_body, _) =
+            msl::write_string(&module, &info, &msl_opts, &msl::PipelineOptions::default()).unwrap();
+        let mut hash: u64 = 0xcbf29ce484222325;
+        for &b in wgsl.as_bytes() {
+            hash ^= b as u64;
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+        let path = tmp.join("borsalino").join(format!("main_{hash:016x}.msl"));
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        // Legacy format: header WITHOUT the ` fn <name>` field.
+        std::fs::write(&path, format!("// borsalino:sizes 0,1\n{msl_body}")).unwrap();
+
+        // The recovery: a cache hit on this legacy file must NOT use it
+        // — compile fresh (emitted-name lookup) and succeed. Before the
+        // fix this call failed with "function 'main' not found".
+        let pipeline = backend.compile_cached("main", wgsl);
+        let input = backend.create_buffer(&[1.0f32, 2.0, 3.0, 4.0]).unwrap();
+        let output = backend.create_buffer_uninit::<f32>(4).unwrap();
+        let p = match pipeline {
+            Ok(p) => p,
+            Err(e) => panic!("legacy cache must be a miss, not a stuck error: {e:?}"),
+        };
+        backend.dispatch(&p, &[&input, &output], (1, 1, 1)).unwrap();
+        let got: Vec<f32> = backend.read_buffer(&output).unwrap();
+        assert_eq!(got, vec![3.0, 4.0, 5.0, 6.0]);
+
+        // And the cache was REWRITTEN in the current format (the
+        // fresh compile's write): the header now names the emitted
+        // kernel.
+        let rewritten = std::fs::read_to_string(&path).unwrap();
+        let (_, entry, _) = split_sizes_header(&rewritten).expect("rewritten header");
+        let entry = entry.expect("rewritten header carries the emitted entry name");
+        assert_ne!(
+            entry, "main",
+            "emitted name must be naga's rename, not 'main'"
+        );
+
+        // Restore the environment for the other serial device tests.
+        match prior {
+            Some(v) => unsafe { std::env::set_var("XDG_CACHE_HOME", v) },
+            None => unsafe { std::env::remove_var("XDG_CACHE_HOME") },
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 
     /// Regression (found by this PR's first mac CI run): a WGSL entry
     /// point named `main` — the most natural name, and one the Vulkan
