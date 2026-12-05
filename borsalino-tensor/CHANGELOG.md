@@ -6,6 +6,35 @@ follows [Semantic Versioning](https://semver.org).
 
 ## [Unreleased]
 
+### Added — T3a: L3 activations and the transcendental equivalence class
+
+- The tolerance machinery: `EquivalenceClass` (Exact / Transcendental)
+  declared per op (default exact — overriding it is a reviewed
+  contract decision), per-seam measured bounds, and the `gpu_l3`
+  probe that measures this hardware's `exp`/`tanh`/`1/sqrt` distances
+  against CPU libm (tanh <= 1 ulp; exp <= 2 ulp normally, 30 ulp at
+  the top of the finite range; 1/sqrt <= 2 ulp).
+- `tanh` — elementwise, the WGSL intrinsic vs CPU `f32::tanh`.
+- `gelu_tanh` — the candle `GeluApproximate` chain (Ijima's pin,
+  Katakuri `Activation::GeluTanh`), same literals and order on both
+  doors; `gelu_erf` is deferred until a consumer names it.
+- `layer_norm` — trailing-axis normalization with affine and runtime
+  `eps` (bits in the u32 params buffer): an add-only mean (bit-exact),
+  a one-fma-per-term variance (single-rounded both doors), and the
+  `1/sqrt` tail seam. Zero trailing axis rejects
+  (`EmptyTrailingAxis`); exact-division constant rows are pinned
+  bit-exact; the mean-division seam amplified by cancellation is
+  measured and bounded on a relative ruler.
+- `softmax` — max-subtracted over the trailing axis, one invocation
+  per leading row; the max subtraction is the numerics contract
+  (mutation-verified). Zero trailing axis rejects.
+- `transpose_last2` — `[..., S, D] -> [..., D, S]`, a pure permutation
+  (bit-exact); the K^T enabler for T3b's composed attention.
+- All five through both doors (harness entries + typed methods), with
+  the empty/error contracts, repeat-dispatch determinism, and four
+  mutation checks (max-subtraction drop, eps drop, index swap, gelu
+  literal corruption — each kills its tests).
+
 ### Fixed — T2d-2 review round 1
 
 - The weight-store test fixture hardcoded a 32-byte second-entry

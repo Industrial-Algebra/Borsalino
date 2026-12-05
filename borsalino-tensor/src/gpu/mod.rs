@@ -62,6 +62,46 @@
 //! views. The binding machinery is the substrate's two doors — whole
 //! buffers vs views — not a duplicated contract.
 //!
+//! # Transcendental ops — the third equivalence seam (T3a)
+//!
+//! L3's activations break the linear exact-match class: the WGSL
+//! `exp`/`tanh` intrinsics and CPU `libm` are different
+//! implementations of the same functions. The operator settled the
+//! design (2026-12-04, T3 plan §2): **measured-ulp tolerance** — the
+//! `gpu_l3` probe measures the seam distances on the hardware it runs
+//! on and the per-op equivalence tests assert within them. Measured
+//! on this stack (RTX 5080):
+//!
+//! - **`tanh`** — <= 1 ulp over the normal range;
+//! - **`exp`** — <= 2 ulp through the normal range, worst 30 ulp at
+//!   the top of the finite range (the exp2 composition's rounding at
+//!   maximum exponent, observed at `x = 88`) — bound 32;
+//! - **`1/sqrt`** — <= 2 ulp (the T2b `sqrt` + `div` pair composed).
+//!
+//! Two amplification classes need a RELATIVE ruler instead of ulp
+//! (the output is small exactly where the seam is amplified, so ulp
+//! overstates the error):
+//!
+//! - **cancellation** — `gelu_tanh`'s `1 + tanh(arg)` cancels on
+//!   negative inputs (measured ~3e-6 relative worst; bound 1e-4);
+//!   `layer_norm`'s mean-division seam amplified by `x - mean`
+//!   cancellation on large-magnitude/small-deviation rows (measured
+//!   ~5.5e-3 relative worst; bound 1e-2). A CONSTANT row whose
+//!   `sum / D` division is exact is bit-exact across doors (pinned);
+//!   one whose division rounds is the wobble corner — the phantom
+//!   deviation is unbounded in relative terms and stays out of the
+//!   equivalence sweep.
+//! - **subnormal results** — the pinned FTZ/DAZ seam (T2a): the GPU
+//!   may flush them; comparisons accept the flushed form.
+//!
+//! `layer_norm`'s mean (an add-only chain) and variance (one explicit
+//! `fma` request per term, both doors) are bit-exact accumulations;
+//! only the tails carry the seam. `softmax` has no cancellation in
+//! `x - m` (differences are large) and stays on the ulp ruler
+//! (measured well under the exp seam's bound). The
+//! [`EquivalenceClass`](crate::op::EquivalenceClass) on each op
+//! declares which ruler its tests use.
+//!
 //! # Architecture-precision ops — the second GPU equivalence seam
 //!
 //! On this stack (RTX 5080, Vulkan via naga) two f32 operations are NOT
@@ -880,6 +920,181 @@ impl<B: GpuBackend> TensorGpu<B> {
     /// per term — the CPU reference's accumulation order and term
     /// granularity. An empty output (`M` or `N` zero) writes nothing;
     /// `K` zero produces an all-zero output (an empty contraction
+    /// Execute `tanh` (T3a) — elementwise, the transcendental
+    /// equivalence class (measured ulp bound, see the module docs).
+    pub fn execute_tanh(
+        &self,
+        input: &[f32],
+        output_len: usize,
+        input_shapes: &[&Shape],
+    ) -> Result<Vec<f32>, TensorError> {
+        self.execute_unary::<crate::ops::l3::Tanh>(input, output_len, input_shapes)
+    }
+
+    /// Execute `gelu_tanh` (T3a) — elementwise, the candle
+    /// `GeluApproximate` chain, transcendental equivalence class.
+    pub fn execute_gelu_tanh(
+        &self,
+        input: &[f32],
+        output_len: usize,
+        input_shapes: &[&Shape],
+    ) -> Result<Vec<f32>, TensorError> {
+        self.execute_unary::<crate::ops::l3::GeluTanh>(input, output_len, input_shapes)
+    }
+
+    /// Execute `softmax` (T3a): `[..., D] -> [..., D]`, max-subtracted
+    /// over each trailing-axis row. One invocation per leading row,
+    /// serial within the row. A zero trailing axis rejects (the shape
+    /// rule); an empty input (zero elements) writes nothing.
+    pub fn execute_softmax(
+        &self,
+        input: &[f32],
+        output_len: usize,
+        input_shapes: &[&Shape],
+    ) -> Result<Vec<f32>, TensorError> {
+        type K = crate::ops::l3::Softmax;
+        require_f32_ports::<K>()?;
+        if input_shapes.len() != 1 {
+            return Err(TensorError::ArityMismatch {
+                op: K::NAME,
+                expected: 1,
+                got: input_shapes.len(),
+            });
+        }
+        if input_shapes[0].rank() < 1 {
+            return Err(TensorError::RankMismatch {
+                op: K::NAME,
+                port: 0,
+                expected: "rank 1 or more",
+                got: input_shapes[0].rank(),
+            });
+        }
+        let out_shape = gate::<K>(input_shapes, &[input.len()], output_len)?;
+        if out_shape.element_count() == 0 {
+            return Ok(Vec::new());
+        }
+        let d = *input_shapes[0].dims().last().expect("rank >= 1 checked") as usize;
+        let rows = input.len() / d;
+        let params = vec![d as u32];
+        let params_buf = self.backend.create_buffer(&params).map_err(gpu_err::<K>)?;
+        Self::ensure_pipeline::<K>(&self.backend, &mut self.pipelines.borrow_mut())?;
+        let cache = self.pipelines.borrow();
+        let pipeline = cache.get(K::NAME).expect("just ensured");
+        let in_buf = self.backend.create_buffer(input).map_err(gpu_err::<K>)?;
+        let out_buf = self
+            .backend
+            .create_buffer_uninit::<f32>(output_len)
+            .map_err(gpu_err::<K>)?;
+        let buffers: Vec<&GpuBuffer> = vec![&in_buf, &out_buf, &params_buf];
+        self.backend
+            .dispatch(pipeline, &buffers, workgroup_count(rows))
+            .map_err(gpu_err::<K>)?;
+        let result: Vec<f32> = self.backend.read_buffer(&out_buf).map_err(gpu_err::<K>)?;
+        Ok(result)
+    }
+
+    /// Execute `layer_norm` (T3a): `[..., D] + [D] weight + [D] bias`
+    /// with runtime `eps` (a model property; carried to the kernel as
+    /// `f32::to_bits` in the trailing u32 params). One invocation per
+    /// leading row. A zero trailing axis rejects (the shape rule); an
+    /// empty values input writes nothing.
+    pub fn execute_layer_norm(
+        &self,
+        values: &[f32],
+        weight: &[f32],
+        bias: &[f32],
+        input_shapes: &[&Shape],
+        eps: f32,
+    ) -> Result<Vec<f32>, TensorError> {
+        type K = crate::ops::l3::LayerNorm;
+        require_f32_ports::<K>()?;
+        let out_shape = gate::<K>(
+            input_shapes,
+            &[values.len(), weight.len(), bias.len()],
+            values.len(),
+        )?;
+        if out_shape.element_count() == 0 {
+            return Ok(Vec::new());
+        }
+        let d = *input_shapes[0]
+            .dims()
+            .last()
+            .expect("shape rule guarantees rank >= 1") as usize;
+        let rows = values.len() / d;
+        // The eps bits ride the params buffer (the kernel bitcasts).
+        let params: Vec<u32> = vec![d as u32, eps.to_bits()];
+        let params_buf = self.backend.create_buffer(&params).map_err(gpu_err::<K>)?;
+        Self::ensure_pipeline::<K>(&self.backend, &mut self.pipelines.borrow_mut())?;
+        let cache = self.pipelines.borrow();
+        let pipeline = cache.get(K::NAME).expect("just ensured");
+        let val_buf = self.backend.create_buffer(values).map_err(gpu_err::<K>)?;
+        let w_buf = self.backend.create_buffer(weight).map_err(gpu_err::<K>)?;
+        let b_buf = self.backend.create_buffer(bias).map_err(gpu_err::<K>)?;
+        let out_len = usize::try_from(out_shape.element_count()).expect("gate caps at u32::MAX");
+        let out_buf = self
+            .backend
+            .create_buffer_uninit::<f32>(out_len)
+            .map_err(gpu_err::<K>)?;
+        let buffers: Vec<&GpuBuffer> = vec![&val_buf, &w_buf, &b_buf, &out_buf, &params_buf];
+        self.backend
+            .dispatch(pipeline, &buffers, workgroup_count(rows))
+            .map_err(gpu_err::<K>)?;
+        let result: Vec<f32> = self.backend.read_buffer(&out_buf).map_err(gpu_err::<K>)?;
+        Ok(result)
+    }
+
+    /// Execute `transpose_last2` (T3a): `[..., S, D] -> [..., D, S]`,
+    /// one invocation per output element — a pure permutation,
+    /// bit-exact cross-door. An empty input writes nothing.
+    pub fn execute_transpose_last2(
+        &self,
+        input: &[f32],
+        output_len: usize,
+        input_shapes: &[&Shape],
+    ) -> Result<Vec<f32>, TensorError> {
+        type K = crate::ops::l3::TransposeLast2;
+        require_f32_ports::<K>()?;
+        if input_shapes.len() != 1 {
+            return Err(TensorError::ArityMismatch {
+                op: K::NAME,
+                expected: 1,
+                got: input_shapes.len(),
+            });
+        }
+        if input_shapes[0].rank() < 2 {
+            return Err(TensorError::RankMismatch {
+                op: K::NAME,
+                port: 0,
+                expected: "rank 2 or more",
+                got: input_shapes[0].rank(),
+            });
+        }
+        let out_shape = gate::<K>(input_shapes, &[input.len()], output_len)?;
+        if out_shape.element_count() == 0 {
+            return Ok(Vec::new());
+        }
+        let dims = input_shapes[0].dims();
+        let n = dims.len();
+        let s = dims[n - 2];
+        let d = dims[n - 1];
+        let params = vec![s, d];
+        let params_buf = self.backend.create_buffer(&params).map_err(gpu_err::<K>)?;
+        Self::ensure_pipeline::<K>(&self.backend, &mut self.pipelines.borrow_mut())?;
+        let cache = self.pipelines.borrow();
+        let pipeline = cache.get(K::NAME).expect("just ensured");
+        let in_buf = self.backend.create_buffer(input).map_err(gpu_err::<K>)?;
+        let out_buf = self
+            .backend
+            .create_buffer_uninit::<f32>(output_len)
+            .map_err(gpu_err::<K>)?;
+        let buffers: Vec<&GpuBuffer> = vec![&in_buf, &out_buf, &params_buf];
+        self.backend
+            .dispatch(pipeline, &buffers, workgroup_count(output_len))
+            .map_err(gpu_err::<K>)?;
+        let result: Vec<f32> = self.backend.read_buffer(&out_buf).map_err(gpu_err::<K>)?;
+        Ok(result)
+    }
+
     /// accumulates to `0.0`, matching the CPU loop).
     pub fn execute_matmul(
         &self,
@@ -1009,6 +1224,98 @@ impl GpuKernel for crate::ops::l3::Relu {
 
     fn params(_input_shapes: &[&Shape]) -> Result<Vec<u32>, TensorError> {
         Ok(Vec::new())
+    }
+}
+
+impl GpuKernel for crate::ops::l3::Tanh {
+    const SOURCE: &'static str = kernels::TANH;
+    /// `tanh_kernel` — a WGSL function named `tanh` would shadow the
+    /// builtin (naga rejects the recursion).
+    const ENTRY: &'static str = "tanh_kernel";
+
+    fn params(_input_shapes: &[&Shape]) -> Result<Vec<u32>, TensorError> {
+        Ok(Vec::new())
+    }
+}
+
+impl GpuKernel for crate::ops::l3::GeluTanh {
+    const SOURCE: &'static str = kernels::GELU_TANH;
+    const ENTRY: &'static str = "gelu_tanh";
+
+    fn params(_input_shapes: &[&Shape]) -> Result<Vec<u32>, TensorError> {
+        Ok(Vec::new())
+    }
+}
+
+impl GpuKernel for crate::ops::l3::LayerNorm {
+    const SOURCE: &'static str = kernels::LAYER_NORM;
+    const ENTRY: &'static str = "layer_norm";
+
+    /// The shape-derived part only (`[D]`): `layer_norm` is dispatched
+    /// exclusively through [`TensorGpu::execute_layer_norm`] and the
+    /// typed door's `layer_norm`, which append the runtime `eps` bits
+    /// — `params` alone would bind an incomplete buffer. There is no
+    /// generic path to `layer_norm` (it is not elementwise), so this
+    /// cannot bind a wrong buffer through a generic entry.
+    fn params(input_shapes: &[&Shape]) -> Result<Vec<u32>, TensorError> {
+        let Some(first) = input_shapes.first() else {
+            return Err(TensorError::GpuDispatch {
+                op: Self::NAME,
+                message: "params called without input shapes".to_string(),
+            });
+        };
+        let d = *first.dims().last().ok_or(TensorError::RankMismatch {
+            op: Self::NAME,
+            port: 0,
+            expected: "rank 1 or more",
+            got: 0,
+        })?;
+        Ok(vec![d])
+    }
+}
+
+impl GpuKernel for crate::ops::l3::Softmax {
+    const SOURCE: &'static str = kernels::SOFTMAX;
+    const ENTRY: &'static str = "softmax";
+
+    fn params(input_shapes: &[&Shape]) -> Result<Vec<u32>, TensorError> {
+        let Some(first) = input_shapes.first() else {
+            return Err(TensorError::GpuDispatch {
+                op: Self::NAME,
+                message: "params called without input shapes".to_string(),
+            });
+        };
+        let d = *first.dims().last().ok_or(TensorError::RankMismatch {
+            op: Self::NAME,
+            port: 0,
+            expected: "rank 1 or more",
+            got: 0,
+        })?;
+        Ok(vec![d])
+    }
+}
+
+impl GpuKernel for crate::ops::l3::TransposeLast2 {
+    const SOURCE: &'static str = kernels::TRANSPOSE_LAST2;
+    const ENTRY: &'static str = "transpose_last2";
+
+    fn params(input_shapes: &[&Shape]) -> Result<Vec<u32>, TensorError> {
+        let Some(first) = input_shapes.first() else {
+            return Err(TensorError::GpuDispatch {
+                op: Self::NAME,
+                message: "params called without input shapes".to_string(),
+            });
+        };
+        let dims = first.dims();
+        if dims.len() < 2 {
+            return Err(TensorError::RankMismatch {
+                op: Self::NAME,
+                port: 0,
+                expected: "rank 2 or more",
+                got: dims.len(),
+            });
+        }
+        Ok(vec![dims[dims.len() - 2], dims[dims.len() - 1]])
     }
 }
 

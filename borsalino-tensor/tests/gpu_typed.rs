@@ -19,6 +19,7 @@
 //! `BORSALINO_TENSOR_REQUIRE_GPU=1` makes the skip a failure.
 
 use borsalino::GpuBackend as _;
+use borsalino_tensor::error::TensorError;
 use borsalino_tensor::gpu::TensorGpu;
 use borsalino_tensor::gpu::typed::GpuTensor;
 use borsalino_tensor::gpu::weights::WeightStore;
@@ -810,4 +811,143 @@ fn typed_chain_is_deterministic() {
     let first = run();
     let second = run();
     assert_eq!(bits(&first), bits(&second));
+}
+
+// ── T3a: the L3 typed-door methods, each == the harness door
+// (bit-exact — the SAME kernel runs both ways), with the typed door's
+// own error contracts ──────────────────────────────────────────────
+
+#[test]
+#[serial_test::serial]
+fn typed_tanh_and_gelu_match_harness_bit_exact() {
+    let Some(backend) = gpu() else { return };
+    let ctx = TensorGpu::new(backend).into_shared();
+    let data: Vec<f32> = (0..20).map(|i| i as f32 * 0.9 - 8.5).collect();
+    let shape = Shape::new(&[4, 5]).expect("fixture");
+    let t = GpuTensor::from_host(&ctx, &data, &shape).expect("upload");
+
+    let tanh_t = t.tanh().expect("tanh").to_host().expect("rb");
+    let tanh_h = ctx
+        .execute_tanh(&data, data.len(), &[&shape])
+        .expect("harness");
+    assert_eq!(bits(&tanh_t), bits(&tanh_h));
+
+    let gelu_t = t.gelu_tanh().expect("gelu").to_host().expect("rb");
+    let gelu_h = ctx
+        .execute_gelu_tanh(&data, data.len(), &[&shape])
+        .expect("harness");
+    assert_eq!(bits(&gelu_t), bits(&gelu_h));
+}
+
+#[test]
+#[serial_test::serial]
+fn typed_softmax_matches_harness_and_sums_to_one() {
+    let Some(backend) = gpu() else { return };
+    let ctx = TensorGpu::new(backend).into_shared();
+    let data: Vec<f32> = vec![1000.0, 1000.5, 999.5, 0.25, -0.25, 0.5];
+    let shape = Shape::new(&[2, 3]).expect("fixture");
+    let t = GpuTensor::from_host(&ctx, &data, &shape).expect("upload");
+
+    let got = t.softmax().expect("softmax");
+    assert_eq!(got.shape().dims(), &[2, 3]);
+    let host = got.to_host().expect("rb");
+    let harness = ctx
+        .execute_softmax(&data, data.len(), &[&shape])
+        .expect("harness");
+    assert_eq!(bits(&host), bits(&harness));
+    for row in 0..2 {
+        let sum: f32 = host[row * 3..row * 3 + 3].iter().sum();
+        assert!((sum - 1.0).abs() < 1e-5);
+    }
+}
+
+#[test]
+#[serial_test::serial]
+fn typed_softmax_error_contracts() {
+    let Some(backend) = gpu() else { return };
+    let ctx = TensorGpu::new(backend).into_shared();
+    // Rank-0 rejects.
+    let scalar =
+        GpuTensor::from_host(&ctx, &[1.0], &Shape::new(&[]).expect("fixture")).expect("upload");
+    match scalar.softmax() {
+        Err(TensorError::RankMismatch { op, .. }) => assert_eq!(op, "softmax"),
+        other => panic!("expected RankMismatch, got {other:?}"),
+    }
+    // Zero trailing axis rejects.
+    let zero =
+        GpuTensor::from_host(&ctx, &[], &Shape::new(&[2, 0]).expect("fixture")).expect("upload");
+    match zero.softmax() {
+        Err(TensorError::EmptyTrailingAxis { op }) => assert_eq!(op, "softmax"),
+        other => panic!("expected EmptyTrailingAxis, got {other:?}"),
+    }
+}
+
+#[test]
+#[serial_test::serial]
+fn typed_layer_norm_matches_harness_bit_exact() {
+    let Some(backend) = gpu() else { return };
+    let ctx = TensorGpu::new(backend).into_shared();
+    let data: Vec<f32> = (0..12).map(|i| i as f32 * 1.25 - 7.0).collect();
+    let v_shape = Shape::new(&[3, 4]).expect("fixture");
+    let w_shape = Shape::new(&[4]).expect("fixture");
+    let b_shape = Shape::new(&[4]).expect("fixture");
+    let t = GpuTensor::from_host(&ctx, &data, &v_shape).expect("upload");
+    let w = GpuTensor::from_host(&ctx, &[0.5, 1.0, 1.5, 2.0], &w_shape).expect("upload");
+    let b = GpuTensor::from_host(&ctx, &[-0.1, 0.0, 0.1, 0.2], &b_shape).expect("upload");
+
+    for eps in [1e-5f32, 1e-12] {
+        let got = t.layer_norm(&w.as_ref(), &b.as_ref(), eps).expect("ln");
+        assert_eq!(got.shape().dims(), &[3, 4]);
+        let host = got.to_host().expect("rb");
+        let harness = ctx
+            .execute_layer_norm(
+                &data,
+                &[0.5, 1.0, 1.5, 2.0],
+                &[-0.1, 0.0, 0.1, 0.2],
+                &[&v_shape, &w_shape, &b_shape],
+                eps,
+            )
+            .expect("harness");
+        assert_eq!(bits(&host), bits(&harness));
+    }
+
+    // The typed gate: weight of the wrong width rejects.
+    let w_bad =
+        GpuTensor::from_host(&ctx, &[1.0; 3], &Shape::new(&[3]).expect("fixture")).expect("upload");
+    match t.layer_norm(&w_bad.as_ref(), &b.as_ref(), 1e-5) {
+        Err(TensorError::InnerDimensionMismatch { op, .. }) => assert_eq!(op, "layer_norm"),
+        other => panic!("expected InnerDimensionMismatch, got {other:?}"),
+    }
+}
+
+#[test]
+#[serial_test::serial]
+fn typed_transpose_last2_matches_harness_and_round_trips() {
+    let Some(backend) = gpu() else { return };
+    let ctx = TensorGpu::new(backend).into_shared();
+    let data: Vec<f32> = (0..30).map(|i| i as f32 * 0.3 - 4.0).collect();
+    let shape = Shape::new(&[2, 3, 5]).expect("fixture");
+    let t = GpuTensor::from_host(&ctx, &data, &shape).expect("upload");
+
+    let got = t.transpose_last2().expect("transpose");
+    assert_eq!(got.shape().dims(), &[2, 5, 3]);
+    let host = got.to_host().expect("rb");
+    let harness = ctx
+        .execute_transpose_last2(&data, data.len(), &[&shape])
+        .expect("harness");
+    assert_eq!(bits(&host), bits(&harness));
+
+    // Round trip: transpose twice is the identity, bit-exact.
+    let back = got.transpose_last2().expect("transpose back");
+    assert_eq!(back.shape().dims(), &[2, 3, 5]);
+    let host_back = back.to_host().expect("rb");
+    assert_eq!(bits(&host_back), bits(&data));
+
+    // Rank < 2 rejects.
+    let rank1 =
+        GpuTensor::from_host(&ctx, &[1.0; 6], &Shape::new(&[6]).expect("fixture")).expect("upload");
+    match rank1.transpose_last2() {
+        Err(TensorError::RankMismatch { op, .. }) => assert_eq!(op, "transpose_last2"),
+        other => panic!("expected RankMismatch, got {other:?}"),
+    }
 }

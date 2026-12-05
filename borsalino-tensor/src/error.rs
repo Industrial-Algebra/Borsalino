@@ -104,6 +104,15 @@ pub enum TensorError {
         got: Dtype,
     },
 
+    /// A trailing-axis op found a zero trailing dimension: the
+    /// statistics of an empty axis are undefined, and unlike a
+    /// reduction there is no identity value to return.
+    #[error("op `{op}` requires a non-empty trailing axis (got 0)")]
+    EmptyTrailingAxis {
+        /// The op's contract name.
+        op: &'static str,
+    },
+
     /// An operand has the wrong rank for its port.
     #[error("op `{op}` port {port} expects {expected}, got rank {got}")]
     RankMismatch {
