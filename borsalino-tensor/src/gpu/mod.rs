@@ -96,9 +96,13 @@
 //!
 //! `layer_norm`'s mean (an add-only chain) and variance (one explicit
 //! `fma` request per term, both doors) are bit-exact accumulations;
-//! only the tails carry the seam. `softmax` has no cancellation in
-//! `x - m` (differences are large) and stays on the ulp ruler
-//! (measured well under the exp seam's bound). The
+//! only the tails carry the seam — including at epsilon scale (the
+//! `1/sqrt` of `var + eps` with `eps` down to 1e-12 measures <= 2 ulp,
+//! probed directly on that domain). `softmax` has no cancellation in
+//! `x - m` (differences are large) and stays on the ulp ruler:
+//! measured 48 ulp worst over full-domain sweeps (the exp seam at its
+//! worst compounds with the division tail and the sum's own seam),
+//! bound 64. The
 //! [`EquivalenceClass`](crate::op::EquivalenceClass) on each op
 //! declares which ruler its tests use.
 //!
@@ -915,11 +919,6 @@ impl<B: GpuBackend> TensorGpu<B> {
         Ok(result)
     }
 
-    /// Execute `matmul` (T2c): `[M,K] x [K,N] -> [M,N]`. One invocation
-    /// per output element, K contraction ascending, one `fma` request
-    /// per term — the CPU reference's accumulation order and term
-    /// granularity. An empty output (`M` or `N` zero) writes nothing;
-    /// `K` zero produces an all-zero output (an empty contraction
     /// Execute `tanh` (T3a) — elementwise, the transcendental
     /// equivalence class (measured ulp bound, see the module docs).
     pub fn execute_tanh(
@@ -1095,6 +1094,11 @@ impl<B: GpuBackend> TensorGpu<B> {
         Ok(result)
     }
 
+    /// Execute `matmul` (T2c): `[M,K] x [K,N] -> `[M,N]`. One invocation
+    /// per output element, K contraction ascending, one `fma` request
+    /// per term — the CPU reference's accumulation order and term
+    /// granularity. An empty output (`M` or `N` zero) writes nothing;
+    /// `K` zero produces an all-zero output (an empty contraction
     /// accumulates to `0.0`, matching the CPU loop).
     pub fn execute_matmul(
         &self,

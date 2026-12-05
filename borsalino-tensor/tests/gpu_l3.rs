@@ -119,13 +119,16 @@ fn probe(@builtin(global_invocation_id) gid: vec3<u32>) {
         -3.0,
     ];
     // Deterministic pseudo-random spread (LCG — no test-dependency on
-    // rand, and the sweep is reproducible).
+    // rand, and the sweep is reproducible). The normalization takes
+    // the top 24 bits over 2^24 (exact in f32); an earlier form
+    // divided a 31-bit extract by u32::MAX, which never exceeded 0.5
+    // and made every random element negative (r1 #80 P3).
     let mut state = 0x1234_5678_u64;
     for _ in 0..200 {
         state = state
             .wrapping_mul(6364136223846793005)
             .wrapping_add(1442695040888963407);
-        let r = (state >> 33) as f32 / (u32::MAX as f32);
+        let r = (state >> 40) as f32 / 16_777_216.0;
         let x = r * 20.0 - 10.0; // in [-10, 10]
         xs.push(x);
     }
@@ -174,6 +177,59 @@ fn probe(@builtin(global_invocation_id) gid: vec3<u32>) {
         "probe: exp max {max_exp} ulp, tanh max {max_tanh} ulp, 1/sqrt max {max_rsqrt} ulp over {} samples",
         xs.len()
     );
+
+    // The `x*x + 0.5` argument form only measures [0.5, 7744.5] —
+    // layer_norm's ACTUAL tail argument is `var + eps`, and eps is
+    // 1e-12..1e-5 with var from 0 upward (r1 #80 P2): probe the
+    // epsilon-scale domain directly.
+    const RSQRT_PROBE: &str = r#"
+@group(0) @binding(0) var<storage, read> args: array<f32>;
+@group(0) @binding(1) var<storage, read_write> out: array<f32>;
+
+@compute @workgroup_size(256)
+fn probe_rsqrt(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let i = gid.x;
+    if (i >= arrayLength(&args)) { return; }
+    out[i] = 1.0 / sqrt(args[i]);
+}
+"#;
+    let eps_args: Vec<f32> = {
+        let mut v: Vec<f32> = Vec::new();
+        for e in [
+            1e-12f32, 1e-11, 1e-10, 1e-9, 1e-8, 1e-7, 1e-6, 1e-5, 1e-4, 1e-3, 1e-2, 1e-1,
+        ] {
+            // var = 0 (the constant-row corner) and var ~ 1 (typical).
+            v.push(e);
+            v.push(e + 1.0);
+            v.push(e + 47.5);
+        }
+        v
+    };
+    let rsqrt_pipeline = backend
+        .compile("probe_rsqrt", RSQRT_PROBE)
+        .expect("compile");
+    let rs_in = backend.create_buffer(&eps_args).expect("buffer");
+    let rs_out = backend
+        .create_buffer_uninit::<f32>(eps_args.len())
+        .expect("buffer");
+    let groups = eps_args.len().div_ceil(256);
+    backend
+        .dispatch(&rsqrt_pipeline, &[&rs_in, &rs_out], (groups as u32, 1, 1))
+        .expect("dispatch");
+    let rs_got: Vec<f32> = backend.read_buffer(&rs_out).expect("read");
+    let mut max_rsqrt_small = 0u32;
+    for (i, &a) in eps_args.iter().enumerate() {
+        let d = ulps(rs_got[i], 1.0 / a.sqrt());
+        max_rsqrt_small = max_rsqrt_small.max(d);
+    }
+    eprintln!(
+        "probe: 1/sqrt epsilon-scale domain ({} args, min 1e-12): max {max_rsqrt_small} ulp",
+        eps_args.len()
+    );
+    assert!(
+        max_rsqrt_small <= 2,
+        "epsilon-scale 1/sqrt seam: {max_rsqrt_small} ulp"
+    );
     // exp: <= 2 ulp through the normal range; the worst is at the top
     // of the finite range (30 ulp observed at x=88 — the exp2
     // composition's rounding at maximum exponent), so the bound is 32.
@@ -209,7 +265,7 @@ fn gpu_tanh_matches_cpu_within_measured_seams() {
         state = state
             .wrapping_mul(6364136223846793005)
             .wrapping_add(1442695040888963407);
-        let r = (state >> 33) as f32 / (u32::MAX as f32);
+        let r = (state >> 40) as f32 / 16_777_216.0;
         input.push(r * 40.0 - 20.0);
     }
     let shape = Shape::new(&[input.len() as u32]).unwrap();
@@ -271,7 +327,7 @@ fn gpu_gelu_tanh_matches_cpu_within_measured_seams() {
         state = state
             .wrapping_mul(6364136223846793005)
             .wrapping_add(1442695040888963407);
-        let r = (state >> 33) as f32 / (u32::MAX as f32);
+        let r = (state >> 40) as f32 / 16_777_216.0;
         input.push(r * 16.0 - 8.0);
     }
     let shape = Shape::new(&[input.len() as u32]).unwrap();
@@ -352,7 +408,7 @@ fn gpu_layer_norm_matches_cpu_within_measured_seams() {
             state = state
                 .wrapping_mul(6364136223846793005)
                 .wrapping_add(1442695040888963407);
-            let r = (state >> 33) as f32 / (u32::MAX as f32);
+            let r = (state >> 40) as f32 / 16_777_216.0;
             row.push(r * 200.0 - 100.0);
         }
         rows.push(row);
@@ -463,10 +519,11 @@ fn gpu_layer_norm_matches_cpu_within_measured_seams() {
 }
 
 /// `softmax` vs the CPU reference: the max is bit-exact (finite
-/// inputs), the exp seam and the division tail measured — the whole
-/// output within the measured chain bound (8 ulp). The max-subtraction
-/// contract is exercised by the large-magnitude rows (without it, exp
-/// overflows to inf and the test fails loudly).
+/// inputs), and the output is measured within 48 ulp worst (full-domain
+/// sweeps — mixed-sign rows; the exp seam at its worst compounds with
+/// the division tail and the sum's own seam), bound 64. The
+/// max-subtraction contract is exercised by the large-magnitude rows
+/// (without it, exp overflows to inf and the test fails loudly).
 #[test]
 #[serial_test::serial]
 fn gpu_softmax_matches_cpu_within_measured_seams() {
@@ -488,7 +545,7 @@ fn gpu_softmax_matches_cpu_within_measured_seams() {
             state = state
                 .wrapping_mul(6364136223846793005)
                 .wrapping_add(1442695040888963407);
-            let r = (state >> 33) as f32 / (u32::MAX as f32);
+            let r = (state >> 40) as f32 / 16_777_216.0;
             row.push(r * 2000.0 - 1000.0);
         }
         rows.push(row);

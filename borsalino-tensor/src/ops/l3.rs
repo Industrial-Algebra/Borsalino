@@ -118,6 +118,18 @@ impl TensorOp for GeluTanh {
 /// (`InnerDimensionMismatch` otherwise). Parallelism is across leading
 /// rows only — one invocation per row, the accumulation serial within
 /// it (the T2b reduction discipline).
+///
+/// **Cross-door equivalence, stated for consumers:** varied rows are
+/// within the measured relative bound (the GPU module docs carry the
+/// numbers). An exactly-constant row whose `sum / D` division is exact
+/// is bit-identical across doors. A constant row whose division ROUNDS
+/// — and near-constant rows generally — sit OUTSIDE that relative
+/// guarantee: the mean's one-ulp division seam becomes a phantom
+/// deviation in `x - mean`, amplified by `s`, and the cross-door drift
+/// is unbounded in relative terms. Real near-constant rows (padding-
+/// adjacent statistics) should expect ~per-mille-level cross-door
+/// differences there; the values are finite and deterministic on each
+/// door, and the output stays dominated by the affine bias.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LayerNorm;
 
