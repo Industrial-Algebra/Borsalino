@@ -71,9 +71,13 @@ fn within_seam(gpu: f32, cpu: f32, bound: u32) -> bool {
 /// `layer_norm`'s `var + eps` is normal by construction: `eps >= 1e-12`
 /// in practice, and the probe documents the class).
 ///
-/// Bounds asserted: `exp` <= 4 ulp, `tanh` <= 4 ulp, `1/sqrt` <= 3 ulp
-/// (sqrt <= 2 + div <= 1, the T2b measured pair) on this hardware
-/// class; the observed maxima print for the record.
+/// Bounds asserted: `exp` <= 32 ulp (worst measured 30 at the top of
+/// the finite range), `tanh` <= 2 ulp (measured 1), `1/sqrt` <= 2 ulp
+/// (measured 2, including the epsilon-scale domain probed below) — on
+/// this hardware class; the observed maxima print for the record
+/// (r2 #80 P3: an earlier revision of this header stated 4/4/3, the
+/// pre-measurement guesses; the assertions are what carry the
+/// contract).
 #[test]
 #[serial_test::serial]
 fn gpu_transcendental_seam_distances() {
