@@ -4,6 +4,46 @@ All notable changes to Borsalino are documented in this file.
 
 ## [Unreleased]
 
+### Fixed — WGSL entry points named `main` failed on Metal
+
+- The Metal compile path looked up the pipeline function by the
+  REQUESTED entry-point name, but naga renames entry points that
+  collide with MSL reserved words — `main` is forbidden by the Metal
+  Shading Language Specification (section 1.4.4), so `fn main`
+  (accepted by the Vulkan door, and the most natural WGSL name)
+  emitted as `main_` and the lookup failed with a confusing
+  "function 'main' not found in compiled library". The compile path
+  now resolves the EMITTED name from naga's translation info and
+  looks that up (un-renamed names are unaffected: emitted ==
+  requested). An entry point whose translation failed surfaces its
+  error instead of falling back to the requested name — a module can
+  contain entries named `main` AND `main_`, where the rename of
+  `main` emits `main_`, and the fallback would look up a kernel
+  belonging to the other entry point. The MSL disk-cache header
+  carries the emitted name, and legacy headers (pre-entry-field)
+  are treated as cache MISSES: the pre-fix compile wrote the cache
+  before the failing lookup, so failed `fn main` compiles left
+  legacy-header residue whose body holds the renamed kernel —
+  loading it with the requested name would keep failing forever.
+  Found by the first mac CI run of the view tests below, which use
+  a `fn main` kernel.
+
+### Added — Metal view-binding runtime tests (T2d-1's deferred
+verification)
+
+- Four device-gated tests in the Metal backend mirroring the Vulkan
+  view suite, written now that the self-hosted Apple Silicon runner is
+  back: a view at an element offset reads exactly its own bytes
+  (offset and length are separate `setBuffer` args — a swap reads from
+  the wrong place), `whole_view` dispatch is bit-identical to plain
+  `dispatch`, `arrayLength` reports the VIEW's span through the
+  `_mslBufferSizes` constant (not the parent allocation), and a
+  1-byte-aligned `u8` view offset rejects at dispatch naming Metal's
+  4-byte floor. These run on the CI mac job (which sets
+  `BORSALINO_REQUIRE_METAL`, so they can never silently skip there);
+  span validation stays pinned backend-free in the lib tests, where it
+  already covers both backends.
+
 ### Added — `GpuBackend::storage_offset_alignment` (additive, T2d-2)
 
 - The backend's storage-buffer offset alignment floor as a trait
