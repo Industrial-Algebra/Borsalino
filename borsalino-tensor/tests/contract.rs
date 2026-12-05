@@ -757,6 +757,7 @@ fn error_taxonomy_is_exhaustive() {
             TensorError::ByteLenMismatch { .. } => "byte_len_mismatch",
             TensorError::OutOfBounds { .. } => "out_of_bounds",
             TensorError::OverlappingEntries { .. } => "overlapping_entries",
+            TensorError::EmptyTrailingAxis { .. } => "empty_trailing_axis",
             TensorError::ManifestArityMismatch { .. } => "manifest_arity_mismatch",
             TensorError::DeterminismDtypeMismatch { .. } => "determinism_dtype_mismatch",
             TensorError::NonContractDtype { .. } => "non_contract_dtype",

@@ -321,6 +321,191 @@ impl<B: GpuBackend> GpuTensor<B> {
         GpuTensor::wrap_output(&self.ctx, out_buf, out_shape)
     }
 
+    /// `tanh` — elementwise activation, transcendental equivalence
+    /// class (measured ulp bound vs the CPU reference).
+    ///
+    /// # Errors
+    ///
+    /// The contract gate's errors, or a dispatch failure.
+    pub fn tanh(&self) -> Result<GpuTensor<B>, TensorError> {
+        type K = crate::ops::l3::Tanh;
+        require_f32_ports::<K>()?;
+        let in_shape = self.layout.shape();
+        let out_shape = gate::<K>(&[in_shape], &[self.len()], self.len())?;
+        require_elementwise::<K>(&[in_shape], &out_shape)?;
+        if out_shape.element_count() == 0 {
+            return GpuTensor::empty(&self.ctx, out_shape);
+        }
+        let lhs_ref = self.as_ref();
+        let views = Self::operand_views(&[&lhs_ref], K::NAME)?;
+        let out_len = self.len();
+        let out_buf = self.ctx.dispatch_typed::<K>(
+            &views,
+            out_len,
+            &[],
+            workgroup_count(out_len),
+            (256, 1, 1),
+        )?;
+        GpuTensor::wrap_output(&self.ctx, out_buf, out_shape)
+    }
+
+    /// `gelu_tanh` — the candle `GeluApproximate` chain, transcendental
+    /// equivalence class.
+    ///
+    /// # Errors
+    ///
+    /// The contract gate's errors, or a dispatch failure.
+    pub fn gelu_tanh(&self) -> Result<GpuTensor<B>, TensorError> {
+        type K = crate::ops::l3::GeluTanh;
+        require_f32_ports::<K>()?;
+        let in_shape = self.layout.shape();
+        let out_shape = gate::<K>(&[in_shape], &[self.len()], self.len())?;
+        require_elementwise::<K>(&[in_shape], &out_shape)?;
+        if out_shape.element_count() == 0 {
+            return GpuTensor::empty(&self.ctx, out_shape);
+        }
+        let lhs_ref = self.as_ref();
+        let views = Self::operand_views(&[&lhs_ref], K::NAME)?;
+        let out_len = self.len();
+        let out_buf = self.ctx.dispatch_typed::<K>(
+            &views,
+            out_len,
+            &[],
+            workgroup_count(out_len),
+            (256, 1, 1),
+        )?;
+        GpuTensor::wrap_output(&self.ctx, out_buf, out_shape)
+    }
+
+    /// `softmax` — max-subtracted over the trailing axis, one
+    /// invocation per leading row (serial within the row). A zero
+    /// trailing axis rejects.
+    ///
+    /// # Errors
+    ///
+    /// [`TensorError::RankMismatch`] for rank-0 inputs,
+    /// [`TensorError::EmptyTrailingAxis`], the contract gate's errors,
+    /// or a dispatch failure.
+    pub fn softmax(&self) -> Result<GpuTensor<B>, TensorError> {
+        type K = crate::ops::l3::Softmax;
+        require_f32_ports::<K>()?;
+        if self.shape().rank() < 1 {
+            return Err(TensorError::RankMismatch {
+                op: K::NAME,
+                port: 0,
+                expected: "rank 1 or more",
+                got: self.shape().rank(),
+            });
+        }
+        let in_shape = self.layout.shape();
+        let out_shape = gate::<K>(&[in_shape], &[self.len()], self.len())?;
+        if out_shape.element_count() == 0 {
+            return GpuTensor::empty(&self.ctx, out_shape);
+        }
+        let d = *self.shape().dims().last().expect("rank >= 1 checked") as usize;
+        let rows = self.len() / d;
+        let lhs_ref = self.as_ref();
+        let views = Self::operand_views(&[&lhs_ref], K::NAME)?;
+        let out_len = self.len();
+        let out_buf = self.ctx.dispatch_typed::<K>(
+            &views,
+            out_len,
+            &[d as u32],
+            workgroup_count(rows),
+            (256, 1, 1),
+        )?;
+        GpuTensor::wrap_output(&self.ctx, out_buf, out_shape)
+    }
+
+    /// `layer_norm` — trailing-axis normalization with affine; `eps`
+    /// is a runtime model property (carried to the kernel as bits in
+    /// the params buffer). One invocation per leading row. A zero
+    /// trailing axis rejects; weight and bias must be `[D]`.
+    ///
+    /// # Errors
+    ///
+    /// [`TensorError::RankMismatch`], [`TensorError::EmptyTrailingAxis`],
+    /// [`TensorError::InnerDimensionMismatch`], the contract gate's
+    /// errors, or a dispatch failure.
+    pub fn layer_norm(
+        &self,
+        weight: &GpuTensorRef<'_>,
+        bias: &GpuTensorRef<'_>,
+        eps: f32,
+    ) -> Result<GpuTensor<B>, TensorError> {
+        type K = crate::ops::l3::LayerNorm;
+        require_f32_ports::<K>()?;
+        let in_shape = self.layout.shape();
+        let w_shape = weight.shape();
+        let b_shape = bias.shape();
+        let out_shape = gate::<K>(
+            &[in_shape, w_shape, b_shape],
+            &[self.len(), weight.len(), bias.len()],
+            self.len(),
+        )?;
+        if out_shape.element_count() == 0 {
+            return GpuTensor::empty(&self.ctx, out_shape);
+        }
+        let d = *in_shape
+            .dims()
+            .last()
+            .expect("shape rule guarantees rank >= 1") as usize;
+        let rows = self.len() / d;
+        let lhs_ref = self.as_ref();
+        let weight_ref = weight.clone();
+        let bias_ref = bias.clone();
+        let views = Self::operand_views(&[&lhs_ref, &weight_ref, &bias_ref], K::NAME)?;
+        let out_len = self.len();
+        let out_buf = self.ctx.dispatch_typed::<K>(
+            &views,
+            out_len,
+            &[d as u32, eps.to_bits()],
+            workgroup_count(rows),
+            (256, 1, 1),
+        )?;
+        GpuTensor::wrap_output(&self.ctx, out_buf, out_shape)
+    }
+
+    /// `transpose_last2` — `[..., S, D] -> [..., D, S]`, a pure
+    /// permutation (bit-exact).
+    ///
+    /// # Errors
+    ///
+    /// [`TensorError::RankMismatch`] for rank < 2, the contract gate's
+    /// errors, or a dispatch failure.
+    pub fn transpose_last2(&self) -> Result<GpuTensor<B>, TensorError> {
+        type K = crate::ops::l3::TransposeLast2;
+        require_f32_ports::<K>()?;
+        if self.shape().rank() < 2 {
+            return Err(TensorError::RankMismatch {
+                op: K::NAME,
+                port: 0,
+                expected: "rank 2 or more",
+                got: self.shape().rank(),
+            });
+        }
+        let in_shape = self.layout.shape();
+        let out_shape = gate::<K>(&[in_shape], &[self.len()], self.len())?;
+        if out_shape.element_count() == 0 {
+            return GpuTensor::empty(&self.ctx, out_shape);
+        }
+        let dims = in_shape.dims();
+        let n = dims.len();
+        let s = dims[n - 2];
+        let d = dims[n - 1];
+        let lhs_ref = self.as_ref();
+        let views = Self::operand_views(&[&lhs_ref], K::NAME)?;
+        let out_len = self.len();
+        let out_buf = self.ctx.dispatch_typed::<K>(
+            &views,
+            out_len,
+            &[s, d],
+            workgroup_count(out_len),
+            (256, 1, 1),
+        )?;
+        GpuTensor::wrap_output(&self.ctx, out_buf, out_shape)
+    }
+
     // ── Binary elementwise / broadcast ─────────────────────────────
 
     fn binary<K>(&self, rhs: &GpuTensorRef<'_>) -> Result<GpuTensor<B>, TensorError>

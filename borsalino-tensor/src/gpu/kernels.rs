@@ -368,3 +368,154 @@ fn batched_matmul(@builtin(global_invocation_id) gid: vec3<u32>) {
     output[i] = acc;
 }
 "#;
+
+/// `tanh(x)` (T3a) — elementwise, the WGSL intrinsic vs the CPU's
+/// `f32::tanh` (libm): cross-door equivalence is the transcendental
+/// class, the measured ulp bound the `gpu_l3` probe pins. The entry
+/// point is `tanh_kernel` (a WGSL function named `tanh` would shadow
+/// the builtin — naga rejects it as recursive). Bindings: input,
+/// output.
+pub const TANH: &str = r#"
+@group(0) @binding(0) var<storage, read> input: array<f32>;
+@group(0) @binding(1) var<storage, read_write> output: array<f32>;
+
+@compute @workgroup_size(256)
+fn tanh_kernel(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let i = gid.x;
+    if (i >= arrayLength(&output)) { return; }
+    output[i] = tanh(input[i]);
+}
+"#;
+
+/// `gelu_tanh(x) = 0.5·x·(1 + tanh(0.7978845608028654·(x + 0.044715·x³)))`
+/// (T3a) — elementwise, the candle `GeluApproximate` chain in the
+/// contract's written order with the same literals the CPU reference
+/// writes. The tanh call is the measured seam; mul/add fusion freedom
+/// (the T2a finding) is inside the same tolerance class. Bindings:
+/// input, output.
+pub const GELU_TANH: &str = r#"
+@group(0) @binding(0) var<storage, read> input: array<f32>;
+@group(0) @binding(1) var<storage, read_write> output: array<f32>;
+
+@compute @workgroup_size(256)
+fn gelu_tanh(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let i = gid.x;
+    if (i >= arrayLength(&output)) { return; }
+    let x = input[i];
+    let c = x * x * x;
+    let inner = x + 0.044715 * c;
+    let arg = 0.7978845608028654 * inner;
+    let t = tanh(arg);
+    output[i] = 0.5 * x * (1.0 + t);
+}
+"#;
+
+/// `layer_norm` (T3a): `[..., D]` + weight `[D]` + bias `[D]` -> the
+/// values' shape. One invocation per leading row (parallelism across
+/// rows only, the T2b discipline): the mean is a plain ascending add
+/// chain (add-only cannot fuse, bit-exact cross-door), the variance
+/// one explicit `fma` request per term (single-rounded both doors),
+/// the scale `1/sqrt(var+eps)` the architecture-precision seam.
+/// Params: `[D, eps_bits]` (eps arrives as `f32::to_bits`, bitcast in
+/// the kernel). Bindings: values, weight, bias, output, params.
+pub const LAYER_NORM: &str = r#"
+@group(0) @binding(0) var<storage, read> values: array<f32>;
+@group(0) @binding(1) var<storage, read> weight: array<f32>;
+@group(0) @binding(2) var<storage, read> bias: array<f32>;
+@group(0) @binding(3) var<storage, read_write> output: array<f32>;
+@group(0) @binding(4) var<storage, read> params: array<u32>;
+
+@compute @workgroup_size(256)
+fn layer_norm(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let d = params[0u];
+    let eps = bitcast<f32>(params[1u]);
+    let rows = arrayLength(&output) / d;
+    let row = gid.x;
+    if (row >= rows) { return; }
+    let base = row * d;
+
+    var sum = 0.0;
+    for (var i = 0u; i < d; i = i + 1u) {
+        sum = sum + values[base + i];
+    }
+    let mean = sum / f32(d);
+
+    var acc = 0.0;
+    for (var i = 0u; i < d; i = i + 1u) {
+        let dev = values[base + i] - mean;
+        acc = fma(dev, dev, acc);
+    }
+    // (`var` is a reserved WGSL keyword — the variance is `v`.)
+    let v = acc / f32(d);
+
+    let s = 1.0 / sqrt(v + eps);
+
+    for (var i = 0u; i < d; i = i + 1u) {
+        output[base + i] = (values[base + i] - mean) * s * weight[i] + bias[i];
+    }
+}
+"#;
+
+/// `softmax` (T3a): `[..., D] -> [..., D]`, max-subtracted over each
+/// trailing-axis row. One invocation per leading row, serial within
+/// the row: the max scan uses the comparison form (finite inputs make
+/// the only ±0.0 ties output-invariant), the sum of exps ascends, and
+/// `exp` is evaluated twice per element — there is no runtime-sized
+/// private scratch in WGSL, and a deterministic intrinsic re-evaluates
+/// exactly. The max subtraction is the numerics contract (dropping it
+/// overflows on large-magnitude rows). Params: `[D]`. Bindings: input,
+/// output, params.
+pub const SOFTMAX: &str = r#"
+@group(0) @binding(0) var<storage, read> input: array<f32>;
+@group(0) @binding(1) var<storage, read_write> output: array<f32>;
+@group(0) @binding(2) var<storage, read> params: array<u32>;
+
+@compute @workgroup_size(256)
+fn softmax(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let d = params[0u];
+    let rows = arrayLength(&output) / d;
+    let row = gid.x;
+    if (row >= rows) { return; }
+    let base = row * d;
+
+    var m = input[base];
+    for (var i = 1u; i < d; i = i + 1u) {
+        let v = input[base + i];
+        if (v > m) { m = v; }
+    }
+
+    var s = 0.0;
+    for (var i = 0u; i < d; i = i + 1u) {
+        s = s + exp(input[base + i] - m);
+    }
+
+    for (var i = 0u; i < d; i = i + 1u) {
+        output[base + i] = exp(input[base + i] - m) / s;
+    }
+}
+"#;
+
+/// `transpose_last2` (T3a): `[..., S, D] -> [..., D, S]`, one
+/// invocation per OUTPUT element (a pure permutation — no arithmetic,
+/// bit-exact cross-door). Flat index math: with leading count `L`,
+/// `out[(l·D + di)·S + si] = in[(l·S + si)·D + di]`. Params: `[S, D]`.
+/// Bindings: input, output, params.
+pub const TRANSPOSE_LAST2: &str = r#"
+@group(0) @binding(0) var<storage, read> input: array<f32>;
+@group(0) @binding(1) var<storage, read_write> output: array<f32>;
+@group(0) @binding(2) var<storage, read> params: array<u32>;
+
+@compute @workgroup_size(256)
+fn transpose_last2(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let i = gid.x;
+    if (i >= arrayLength(&output)) { return; }
+    let s = params[0u];
+    let d = params[1u];
+    let sd = s * d;
+    let l = i / sd;
+    let r = i % sd;
+    let di = r / s;
+    let si = r % s;
+    output[i] = input[l * sd + si * d + di];
+}
+"#;
