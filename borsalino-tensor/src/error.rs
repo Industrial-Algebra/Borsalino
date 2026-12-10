@@ -113,6 +113,22 @@ pub enum TensorError {
         op: &'static str,
     },
 
+    /// An attention mask operand holds a value outside `{0.0, 1.0}`
+    /// (T3b — the mask is the tokenizer's 0/1 form; partial attention
+    /// weights are not in the contract).
+    #[error("op `{op}` port {port} mask index {index} is {}, expected 0.0 or 1.0", f32::from_bits(*value_bits))]
+    InvalidMask {
+        /// The op's contract name.
+        op: &'static str,
+        /// Zero-based input port index (the mask port).
+        port: usize,
+        /// The offending element's flat index.
+        index: usize,
+        /// The offending value as bits (f32 is not `Eq`; the message
+        /// renders it via `from_bits`).
+        value_bits: u32,
+    },
+
     /// An operand has the wrong rank for its port.
     #[error("op `{op}` port {port} expects {expected}, got rank {got}")]
     RankMismatch {

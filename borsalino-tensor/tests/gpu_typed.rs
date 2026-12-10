@@ -18,6 +18,8 @@
 //! GPU tests skip without a device (the `gpu()` helper);
 //! `BORSALINO_TENSOR_REQUIRE_GPU=1` makes the skip a failure.
 
+mod common;
+
 use borsalino::GpuBackend as _;
 use borsalino_tensor::error::TensorError;
 use borsalino_tensor::gpu::TensorGpu;
@@ -949,5 +951,268 @@ fn typed_transpose_last2_matches_harness_and_round_trips() {
     match rank1.transpose_last2() {
         Err(TensorError::RankMismatch { op, .. }) => assert_eq!(op, "transpose_last2"),
         other => panic!("expected RankMismatch, got {other:?}"),
+    }
+}
+
+// ── T3b: composed attention on the typed door ────────────────────────
+
+use borsalino_tensor::exec::Executable;
+use borsalino_tensor::ops::l3::Attention;
+
+/// The CPU reference, called through the same Executable the cpu_l3
+/// suite pins — the cross-door oracle.
+fn cpu_attention(q: &[f32], k: &[f32], v: &[f32], mask: &[f32], dims: &[u32]) -> Vec<f32> {
+    use common::{f32_layout, view};
+    let shapes = [
+        f32_layout(&dims[..4]),
+        f32_layout(&dims[..4]),
+        f32_layout(&dims[..4]),
+        f32_layout(&[dims[0], dims[2]]),
+    ];
+    let mut out = vec![0.0f32; q.len()];
+    Attention::execute(
+        (
+            view(&shapes[0], q),
+            view(&shapes[1], k),
+            view(&shapes[2], v),
+            view(&shapes[3], mask),
+        ),
+        &mut out,
+    )
+    .expect("cpu reference");
+    out
+}
+
+/// Max relative difference with a small-denominator floor.
+fn max_rel(got: &[f32], want: &[f32]) -> f32 {
+    got.iter()
+        .zip(want)
+        .map(|(g, w)| ((g - w) / w.abs().max(1e-3)).abs())
+        .fold(0.0f32, f32::max)
+}
+
+#[test]
+#[serial_test::serial]
+fn typed_attention_matches_the_cpu_reference() {
+    let Some(backend) = gpu() else { return };
+    let ctx = TensorGpu::new(backend).into_shared();
+    // Mixed-sign fixed fixtures: B=2 (batch 0 unmasked, batch 1 with
+    // two padded keys), H=2, S=5, D=4.
+    let dims = [2u32, 2, 5, 4];
+    let mut lcg = 0x5DEECE66Du64;
+    let mut next = || {
+        lcg = lcg
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (lcg >> 40) as f32 / 16_777_216.0 * 2.0 - 1.0
+    };
+    let n = (2 * 2 * 5 * 4) as usize;
+    let q: Vec<f32> = (0..n).map(|_| next()).collect();
+    let k: Vec<f32> = (0..n).map(|_| next()).collect();
+    let v: Vec<f32> = (0..n).map(|_| next()).collect();
+    let mask: Vec<f32> = (0..10)
+        .map(|i| if i < 5 || i < 8 { 1.0 } else { 0.0 })
+        .collect();
+    let shape = Shape::new(&dims).expect("fixture");
+    let q_t = GpuTensor::from_host(&ctx, &q, &shape).expect("upload");
+    let k_t = GpuTensor::from_host(&ctx, &k, &shape).expect("upload");
+    let v_t = GpuTensor::from_host(&ctx, &v, &shape).expect("upload");
+    let got = q_t
+        .attention(&k_t, &v_t, &mask)
+        .expect("attention")
+        .to_host()
+        .expect("rb");
+    assert_eq!(got.len(), n);
+    let want = cpu_attention(&q, &k, &v, &mask, &dims);
+    let rel = max_rel(&got, &want);
+    eprintln!("typed attention vs CPU reference: max relative {rel:.3e}");
+    // The softmax seam (48 ulp measured on the probs) flows through
+    // the V contraction: measured 7.1e-7 worst on this fixture class
+    // (the seam lands on already-small probability tails, which the
+    // V contraction averages down). Bound 1e-5 — the measured value
+    // with margin for fixture variation.
+    assert!(rel < 1e-5, "cross-door relative {rel}");
+
+    // Determinism: a second dispatch is bit-for-bit.
+    let again = q_t
+        .attention(&k_t, &v_t, &mask)
+        .expect("attention 2")
+        .to_host()
+        .expect("rb");
+    assert_eq!(bits(&got), bits(&again));
+}
+
+#[test]
+#[serial_test::serial]
+fn typed_attention_padded_key_column_contributes_exactly_zero() {
+    let Some(backend) = gpu() else { return };
+    let ctx = TensorGpu::new(backend).into_shared();
+    let dims = [1u32, 2, 5, 3];
+    let mut lcg = 0x1234_5678_9ABC_DEF0u64;
+    let mut next = || {
+        lcg = lcg
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (lcg >> 40) as f32 / 16_777_216.0 * 2.0 - 1.0
+    };
+    let n = (2 * 5 * 3) as usize;
+    let q: Vec<f32> = (0..n).map(|_| next()).collect();
+    let k: Vec<f32> = (0..n).map(|_| next()).collect();
+    let v: Vec<f32> = (0..n).map(|_| next()).collect();
+    // Poison the padded key's V row: if its weight is EXACTLY zero the
+    // output cannot see it (0.0 * 1e30 = 0.0); an approximate zero
+    // would light up at ~1e22.
+    let mut poisoned = v.clone();
+    let (h, s, d) = (2usize, 5, 3);
+    for hh in 0..h {
+        for dd in 0..d {
+            poisoned[(hh * s + (s - 1)) * d + dd] = 1e30;
+        }
+    }
+    let mask = vec![1.0f32, 1.0, 1.0, 1.0, 0.0];
+    let shape = Shape::new(&dims).expect("fixture");
+    let q_t = GpuTensor::from_host(&ctx, &q, &shape).expect("upload");
+    let k_t = GpuTensor::from_host(&ctx, &k, &shape).expect("upload");
+    let clean_t = GpuTensor::from_host(&ctx, &v, &shape).expect("upload");
+    let poison_t = GpuTensor::from_host(&ctx, &poisoned, &shape).expect("upload");
+    let clean = q_t
+        .attention(&k_t, &clean_t, &mask)
+        .expect("attention")
+        .to_host()
+        .expect("rb");
+    let poison = q_t
+        .attention(&k_t, &poison_t, &mask)
+        .expect("attention")
+        .to_host()
+        .expect("rb");
+    assert_eq!(
+        bits(&clean),
+        bits(&poison),
+        "padded weight must be exactly 0"
+    );
+    assert!(clean.iter().all(|x| x.is_finite()));
+}
+
+#[test]
+#[serial_test::serial]
+fn typed_attention_fully_masked_row_is_uniform() {
+    let Some(backend) = gpu() else { return };
+    let ctx = TensorGpu::new(backend).into_shared();
+    let (s, d) = (4usize, 3);
+    let dims = [1u32, 1, 4, 3];
+    // Varied Q/K (r1 #80's lesson: an all-equal fixture makes every
+    // row uniform REGARDLESS of the mask, and a mask-inversion
+    // mutation survives). With varied keys, an unmasked path would
+    // NOT be uniform — the uniform assertion then proves the mask
+    // pushed every score to f32::MIN.
+    let q: Vec<f32> = (0..s * d).map(|i| (i % 7) as f32 * 0.11 - 0.3).collect();
+    let k: Vec<f32> = (0..s * d).map(|i| (i % 5) as f32 * 0.13 - 0.2).collect();
+    let v: Vec<f32> = (0..s * d).map(|i| i as f32).collect();
+    let mask = vec![0.0f32; s];
+    let shape = Shape::new(&dims).expect("fixture");
+    let q_t = GpuTensor::from_host(&ctx, &q, &shape).expect("upload");
+    let k_t = GpuTensor::from_host(&ctx, &k, &shape).expect("upload");
+    let v_t = GpuTensor::from_host(&ctx, &v, &shape).expect("upload");
+    let got = q_t
+        .attention(&k_t, &v_t, &mask)
+        .expect("attention")
+        .to_host()
+        .expect("rb");
+    // probs = 1/S exactly (every score is f32::MIN — a small |q·k|
+    // addition vanishes below the half-ulp at MIN — so every
+    // difference is 0 and every exp is 1); out[i,d] = Σ_j
+    // (1/S)·v[j,d] with the same fma chain.
+    let inv_s = 1.0f32 / s as f32;
+    for i in 0..s {
+        for dd in 0..d {
+            let mut acc = 0.0f32;
+            for j in 0..s {
+                acc = inv_s.mul_add(v[j * d + dd], acc);
+            }
+            assert_eq!(
+                got[i * d + dd].to_bits(),
+                acc.to_bits(),
+                "uniform row, i {i} d {dd}"
+            );
+        }
+    }
+}
+
+#[test]
+#[serial_test::serial]
+fn typed_attention_error_contracts() {
+    let Some(backend) = gpu() else { return };
+    let ctx = TensorGpu::new(backend).into_shared();
+    let dims = [2u32, 2, 3, 2];
+    let n = (2 * 2 * 3 * 2) as usize;
+    let q = vec![0.0f32; n];
+    let k = vec![0.0f32; n];
+    let v = vec![0.0f32; n];
+    let shape = Shape::new(&dims).expect("fixture");
+    let rank3 = Shape::new(&[2, 3, 2]).expect("fixture");
+
+    // Q rank 3 (12 elements for the [2,3,2] shape).
+    let q3 = GpuTensor::from_host(&ctx, &q[..12], &rank3).expect("upload");
+    let k_t = GpuTensor::from_host(&ctx, &k, &shape).expect("upload");
+    let v_t = GpuTensor::from_host(&ctx, &v, &shape).expect("upload");
+    match q3.attention(&k_t, &v_t, &[1.0; 6]) {
+        Err(TensorError::RankMismatch { op, port, .. }) => {
+            assert_eq!((op, port), ("attention", 0));
+        }
+        other => panic!("expected RankMismatch, got {other:?}"),
+    }
+
+    // K disagrees with Q (32 elements for the [2,2,4,2] shape).
+    let q_t = GpuTensor::from_host(&ctx, &q, &shape).expect("upload");
+    let k_bad = GpuTensor::from_host(&ctx, &[0.0f32; 32], &Shape::new(&[2, 2, 4, 2]).expect("f"))
+        .expect("upload");
+    match q_t.attention(&k_bad, &v_t, &[1.0; 6]) {
+        Err(TensorError::BatchDimensionMismatch { op, .. }) => assert_eq!(op, "attention"),
+        other => panic!("expected BatchDimensionMismatch, got {other:?}"),
+    }
+
+    // Mask length wrong.
+    match q_t.attention(&k_t, &v_t, &[1.0; 5]) {
+        Err(TensorError::ByteLenMismatch { name, .. }) => {
+            assert!(name.contains("attention"));
+        }
+        other => panic!("expected ByteLenMismatch, got {other:?}"),
+    }
+
+    // Mask value outside {0.0, 1.0}.
+    match q_t.attention(&k_t, &v_t, &[1.0, 1.0, 1.0, 1.0, 1.0, 0.5]) {
+        Err(TensorError::InvalidMask { op, index, .. }) => {
+            assert_eq!(op, "attention");
+            assert_eq!(index, 5);
+        }
+        other => panic!("expected InvalidMask, got {other:?}"),
+    }
+}
+
+#[test]
+#[serial_test::serial]
+fn typed_attention_empty_contracts() {
+    let Some(backend) = gpu() else { return };
+    let ctx = TensorGpu::new(backend).into_shared();
+    // S=0: the output is empty BEFORE the softmax could reject a zero
+    // trailing axis. D=0 and B=0 likewise.
+    for (dims, mask_len) in [
+        ([2u32, 1, 0, 3], 0usize), // S=0
+        ([2u32, 1, 3, 0], 6),      // D=0
+        ([0u32, 2, 3, 2], 0),      // B=0
+        ([2u32, 0, 3, 2], 6),      // H=0
+    ] {
+        let n = dims.iter().map(|&x| x as usize).product::<usize>();
+        let shape = Shape::new(&dims).expect("fixture");
+        let q = vec![0.0f32; n];
+        let k = vec![0.0f32; n];
+        let v = vec![0.0f32; n];
+        let mask = vec![1.0f32; mask_len];
+        let q_t = GpuTensor::from_host(&ctx, &q, &shape).expect("upload");
+        let k_t = GpuTensor::from_host(&ctx, &k, &shape).expect("upload");
+        let v_t = GpuTensor::from_host(&ctx, &v, &shape).expect("upload");
+        let got = q_t.attention(&k_t, &v_t, &mask).expect("empty attention");
+        assert_eq!(got.shape().dims(), &dims, "dims {dims:?}");
+        assert_eq!(got.to_host().expect("rb").len(), n);
     }
 }

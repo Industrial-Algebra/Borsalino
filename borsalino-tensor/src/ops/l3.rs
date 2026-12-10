@@ -230,3 +230,80 @@ impl TensorOp for TransposeLast2 {
     const DETERMINISM: DeterminismClass = DeterminismClass::BitExact;
     const SHAPE_RULE: ShapeRule = ShapeRule::TransposeLast2;
 }
+
+/// Scaled dot-product attention with additive mask, composed from the
+/// L0–L2 ops (T3b, handover §3 L3 — the composed form first; the fused
+/// 4-D kernel is T3c).
+///
+/// Operands: `Q`, `K`, `V` all `[B,H,S,D]` (the self-attention BERT
+/// shape — cross-attention with distinct `S_q`/`S_kv` is not in the
+/// measured surface), and the fleet-native mask `[B,S]` 0/1 (the
+/// tokenizer's form — the same mask `masked_mean` takes). Output:
+/// `[B,H,S,D]`.
+///
+/// The composition, in order:
+///
+/// 1. `scale = 1/sqrt(D)`, computed ONCE on the host (the same Rust
+///    expression on both doors — bit-identical), applied to `Q` as a
+///    `[1]`-broadcast multiply. A real rounding step that happens once
+///    on `Q`, not per score — the standard implementation order, and
+///    it keeps the score GEMM pure.
+/// 2. `scores = Q_scaled · K^T` — `batched_matmul` with
+///    `transpose_last2(K)` (the T2c FixedOrderGemm: one invocation per
+///    output element, `D` ascending, one `fma` request per term —
+///    bit-exact cross-door).
+/// 3. `scores += additive_mask` — the mask becomes `[B,1,1,S]` with
+///    `select(+0.0, MASK_NEG, m != 0.0)` entries (`MASK_NEG =
+///    f32::MIN`, the candle/HF convention; the formula
+///    `(1 - m) · MASK_NEG` is the semantic statement — the
+///    implementation uses `select` so an unmasked position adds
+///    exactly `+0.0`, never `-0.0`), broadcast-added over `H` and
+///    `S_q`. Exact arithmetic — the seam-free step.
+/// 4. `probs = softmax(scores)` over the trailing axis (the T3a
+///    contract: max-subtracted, fixed order, the transcendental seam
+///    the only cross-door difference).
+/// 5. `out = probs · V` — `batched_matmul` (FixedOrderGemm, exact).
+///
+/// **The mask contract** (both the composed and the fused doors share
+/// it): a padded key column pushes its score to `f32::MIN`, so
+/// `exp(f32::MIN - m)` underflows to exactly `0.0` whenever any
+/// unmasked entry exists — the padded column's weight is EXACTLY zero,
+/// not approximately. A fully masked row (a padded query, or a row
+/// whose every key is padded): every score is `f32::MIN`, the max is
+/// `f32::MIN`, every difference is `0.0`, every `exp` is `1.0`, and
+/// the row softmaxes to **uniform `1/S`** — finite, NaN-free,
+/// deterministic, and discarded downstream by `masked_mean` pooling
+/// (the Ijima path's own discipline; the HF behavior, pinned here).
+///
+/// Empty contracts: a zero `S` (or `B`/`H`) makes the output empty —
+/// the composition short-circuits before the softmax's
+/// `EmptyTrailingAxis` rejection (an empty attention has no rows to
+/// normalize). A zero `D` scales nothing (the multiply sees no
+/// elements), the score GEMM's empty contraction produces zeros, and
+/// the output is the empty `[B,H,S,0]`.
+///
+/// Determinism: every kernel in the composition is a fixed-order
+/// form (FixedOrderGemm + the softmax's serial row). Equivalence:
+/// Transcendental — the softmax seam is the only cross-door
+/// difference; everything else is exact.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Attention;
+
+impl TensorOp for Attention {
+    const NAME: &'static str = "attention";
+    const LEVEL: OpLevel = OpLevel::L3;
+    const INPUTS: &'static [PortSpec] = &[
+        PortSpec::f32(),
+        PortSpec::f32(),
+        PortSpec::f32(),
+        PortSpec::f32(),
+    ];
+    const OUTPUT: PortSpec = PortSpec::f32();
+    const DETERMINISM: DeterminismClass = DeterminismClass::FixedOrderGemm;
+    const SHAPE_RULE: ShapeRule = ShapeRule::Attention;
+    const EQUIVALENCE: crate::op::EquivalenceClass = crate::op::EquivalenceClass::Transcendental;
+}
+
+/// `f32::MIN` — the additive value a padded position contributes to a
+/// score (the candle/HF convention; see [`Attention`]).
+pub const MASK_NEG: f32 = f32::MIN;

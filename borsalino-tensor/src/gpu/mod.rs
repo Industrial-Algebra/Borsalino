@@ -94,6 +94,14 @@
 //! - **subnormal results** — the pinned FTZ/DAZ seam (T2a): the GPU
 //!   may flush them; comparisons accept the flushed form.
 //!
+//! The composed `attention` (T3b) adds no new seam: every kernel it
+//! chains is one of the measured forms above, and its cross-door
+//! drift is the softmax seam flowing through the V contraction —
+//! 7.1e-7 relative worst measured (bound 1e-5), because the seam
+//! lands on already-small probability tails that the contraction
+//! averages down. Its exact steps (scale, GEMM, additive mask, GEMM)
+//! carry no seam at all.
+//!
 //! `layer_norm`'s mean (an add-only chain) and variance (one explicit
 //! `fma` request per term, both doors) are bit-exact accumulations;
 //! only the tails carry the seam — including at epsilon scale (the

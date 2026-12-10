@@ -208,3 +208,119 @@ impl Executable for crate::ops::l3::TransposeLast2 {
         Ok(())
     }
 }
+
+impl Executable for crate::ops::l3::Attention {
+    /// The Q, K, V views (`[B,H,S,D]`, port order) and the `[B,S]`
+    /// 0/1 mask view.
+    type Operands<'a> = (View<'a, f32>, View<'a, f32>, View<'a, f32>, View<'a, f32>);
+    type Output = f32;
+
+    /// The composed attention reference (T3b) — and the oracle the
+    /// fused T3c kernel is equivalence-checked against. Mirrors the
+    /// composed pipeline's arithmetic exactly (scale multiply, fma-per-
+    /// term GEMMs, the T3a softmax order), so the ONLY cross-door seam
+    /// is the softmax's transcendental intrinsics.
+    fn execute(
+        (q, k, v, mask): (View<'_, f32>, View<'_, f32>, View<'_, f32>, View<'_, f32>),
+        output: &mut [f32],
+    ) -> Result<(), TensorError> {
+        let out_shape = validate::<Self>(&[q.layout, k.layout, v.layout, mask.layout])?;
+        check_span::<Self>(0, q.layout, q.data.len())?;
+        check_span::<Self>(1, k.layout, k.data.len())?;
+        check_span::<Self>(2, v.layout, v.data.len())?;
+        check_span::<Self>(3, mask.layout, mask.data.len())?;
+        check_output::<Self>(&out_shape, output.len())?;
+        require_finite::<Self>(0, q.data)?;
+        require_finite::<Self>(1, k.data)?;
+        require_finite::<Self>(2, v.data)?;
+        require_finite::<Self>(3, mask.data)?;
+
+        let dims = q.layout.shape().dims();
+        let (b, h, s, d) = (
+            dims[0] as usize,
+            dims[1] as usize,
+            dims[2] as usize,
+            dims[3] as usize,
+        );
+        // Empty outputs (a zero B, H, S, or D) write nothing — every
+        // loop below has an empty trip count. A zero D leaves the
+        // score accumulators at 0.0 (the T2c empty-contraction
+        // contract) and the output loop empty.
+        let scale = 1.0 / (d as f32).sqrt();
+
+        // Step 1 — the scale, applied once to Q (a plain multiply:
+        // the [1]-broadcast multiply kernel is exact, no fma).
+        let mut q_scaled = vec![0.0f32; s * d];
+        // Step 4 scratch — the row softmax probabilities.
+        let mut probs = vec![0.0f32; s * s];
+
+        for bb in 0..b {
+            for hh in 0..h {
+                let q_base = (bb * h + hh) * s * d;
+                for i in 0..s {
+                    for dd in 0..d {
+                        q_scaled[i * d + dd] = q.data[q_base + i * d + dd] * scale;
+                    }
+                }
+                // Step 2 — scores = Q_scaled · K^T, the FixedOrderGemm
+                // accumulation (per output element, D ascending, one
+                // fma per term — `lhs.mul_add(rhs, acc)`, the T2c
+                // reference form).
+                let k_base = (bb * h + hh) * s * d;
+                let mut scores = vec![0.0f32; s * s];
+                for i in 0..s {
+                    for j in 0..s {
+                        let mut acc = 0.0f32;
+                        for dd in 0..d {
+                            acc = q_scaled[i * d + dd].mul_add(k.data[k_base + j * d + dd], acc);
+                        }
+                        scores[i * s + j] = acc;
+                    }
+                }
+                // Step 3 — the additive mask (select(+0.0, MASK_NEG,
+                // m != 0.0)): exact arithmetic.
+                let mask_base = bb * s;
+                for i in 0..s {
+                    for j in 0..s {
+                        scores[i * s + j] += if mask.data[mask_base + j] != 0.0 {
+                            0.0
+                        } else {
+                            crate::ops::l3::MASK_NEG
+                        };
+                    }
+                }
+                // Step 4 — softmax over the trailing axis, the T3a
+                // order (comparison max, exp, ascending sum, divide).
+                for i in 0..s {
+                    let x = &scores[i * s..(i + 1) * s];
+                    let mut m = x[0];
+                    for &val in &x[1..] {
+                        if val > m {
+                            m = val;
+                        }
+                    }
+                    let mut sum = 0.0f32;
+                    for &val in x {
+                        sum += (val - m).exp();
+                    }
+                    for (j, &val) in x.iter().enumerate() {
+                        probs[i * s + j] = (val - m).exp() / sum;
+                    }
+                }
+                // Step 5 — out = probs · V, the FixedOrderGemm form
+                // again (S ascending, one fma per term).
+                let v_base = (bb * h + hh) * s * d;
+                for i in 0..s {
+                    for dd in 0..d {
+                        let mut acc = 0.0f32;
+                        for j in 0..s {
+                            acc = probs[i * s + j].mul_add(v.data[v_base + j * d + dd], acc);
+                        }
+                        output[((bb * h + hh) * s + i) * d + dd] = acc;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}

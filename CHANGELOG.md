@@ -4,6 +4,34 @@ All notable changes to Borsalino are documented in this file.
 
 ## [Unreleased]
 
+### Added — composed scaled dot-product attention (borsalino-tensor T3b)
+
+- `Attention` (L3, composed): Q/K/V `[B,H,S,D]` + the fleet-native
+  `[B,S]` 0/1 mask (the tokenizer's form) -> `[B,H,S,D]`. The typed
+  door's `GpuTensor::attention` composes the existing kernels —
+  host-computed `1/sqrt(D)` scale applied once to Q as a
+  `[1]`-broadcast multiply, `transpose_last2` + `batched_matmul`
+  scores, the additive mask built host-side as `[B,1,1,S]`
+  (`select(+0.0, f32::MIN, m != 0.0)` — an unmasked position adds
+  exactly +0.0, never -0.0), `softmax`, and `probs · V`. The CPU
+  reference mirrors the composition's arithmetic exactly (the oracle
+  for T3c's fused kernel); the only cross-door seam is the softmax
+  intrinsics, measuring 7.1e-7 relative worst on the composed chain
+  (bound 1e-5). Two `[B,H,S,S]` intermediates live on device — the
+  fused T3c kernel removes them.
+- The mask contract, shared by every door: a padded key column's
+  weight is EXACTLY zero (`exp` underflow — pinned by poison-the-V
+  tests), and a fully masked row softmaxes to uniform `1/S` (every
+  score `f32::MIN`, every difference 0) — finite, NaN-free, and
+  discarded downstream by `masked_mean` pooling. A mask value
+  outside `{0.0, 1.0}` rejects (`InvalidMask` — partial attention
+  weights are not in the contract).
+- Empty contracts: zero `B`/`H`/`S`/`D` all produce the empty
+  output (the composition short-circuits before softmax's
+  `EmptyTrailingAxis` rejection; zero `D` leaves the score GEMM's
+  empty contraction at zeros). Determinism: every kernel in the
+  composition is fixed-order. Equivalence class: Transcendental.
+
 ### Fixed — WGSL entry points named `main` failed on Metal
 
 - The Metal compile path looked up the pipeline function by the

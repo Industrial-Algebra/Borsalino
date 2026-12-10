@@ -764,6 +764,7 @@ fn error_taxonomy_is_exhaustive() {
             TensorError::NonFiniteInput { .. } => "non_finite_input",
             TensorError::IndexOutOfRange { .. } => "index_out_of_range",
             TensorError::EmptyReduction { .. } => "empty_reduction",
+            TensorError::InvalidMask { .. } => "invalid_mask",
         }
     }
 
@@ -867,6 +868,13 @@ fn error_taxonomy_is_exhaustive() {
             rows: 4,
         },
         TensorError::EmptyReduction { op: "max" },
+        // T3b: the mask contract rejects partial weights.
+        TensorError::InvalidMask {
+            op: "attention",
+            port: 3,
+            index: 5,
+            value_bits: 0.5f32.to_bits(),
+        },
     ];
 
     let slugs: Vec<&'static str> = cases.iter().map(slug).collect();
@@ -894,6 +902,7 @@ fn error_taxonomy_is_exhaustive() {
             "non_finite_input",
             "index_out_of_range",
             "empty_reduction",
+            "invalid_mask",
         ]
     );
 
@@ -905,6 +914,13 @@ fn error_taxonomy_is_exhaustive() {
         .find(|error| matches!(error, TensorError::ArityMismatch { .. }))
         .expect("the taxonomy covers ArityMismatch");
     assert!(arity.to_string().contains("add"));
+
+    // InvalidMask renders the offending value from its bits.
+    let mask_err = cases
+        .iter()
+        .find(|error| matches!(error, TensorError::InvalidMask { .. }))
+        .expect("the taxonomy covers InvalidMask");
+    assert!(mask_err.to_string().contains("0.5"));
 }
 
 // ── issue #71: relu, transpose_2d, shape ergonomics ───────────────────
