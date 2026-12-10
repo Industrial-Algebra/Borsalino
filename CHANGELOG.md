@@ -4,6 +4,46 @@ All notable changes to Borsalino are documented in this file.
 
 ## [Unreleased]
 
+### Added — composed scaled dot-product attention (borsalino-tensor T3b)
+
+- `Attention` (L3, composed): Q/K/V `[B,H,S,D]` + the fleet-native
+  `[B,S]` 0/1 mask (the tokenizer's form) -> `[B,H,S,D]`. The typed
+  door's `GpuTensor::attention` composes the kernels —
+  host-computed `1/sqrt(D)` scale applied once to Q as a
+  `[1]`-broadcast multiply, `transpose_last2` + `batched_matmul`
+  scores, the mask step, `softmax`, and `probs · V`. The CPU
+  reference mirrors the composition's arithmetic exactly (the oracle
+  for T3c's fused kernel); the only cross-door seam is the softmax
+  intrinsics, measuring 7.1e-7 relative worst on the composed chain
+  (bound 1e-5). Two `[B,H,S,S]` intermediates live on device — the
+  fused T3c kernel removes them.
+- `AttentionMask` (L3, exact, broadcast): the mask step —
+  `select(f32::MIN, score, mask != 0.0)`. REPLACE, not the
+  candle/HF additive `score + (1-m)·MIN`: addition only reaches MIN
+  when `|score|` is far below the half-ulp at MIN (~1e31); a
+  `1e38` score stays above MIN and a `-1e38` one overflows the sum
+  to `-inf` (NaN through softmax). Selection makes the masked value
+  exactly MIN for every input. The `{0.0, 1.0}` restriction is
+  `Attention`'s contract; the select itself is truthy.
+- The mask contract, stated precisely (review r1 sharpened it):
+  a fully masked row softmaxes to uniform `1/S` UNCONDITIONALLY
+  (every score replaced by MIN — pinned on both doors with
+  huge-magnitude K fixtures); a padded key column's weight is
+  exactly zero whenever the row's max unmasked score exceeds
+  `f32::MIN` (every practical input; `exp` underflow — pinned by
+  poison-the-V tests); the one corner no finite floor can close: a
+  row whose every unmasked score is itself exactly `f32::MIN`
+  softmaxes to uniform (softmax of indistinguishable values; only
+  `-inf` is below every finite score, and the shared finiteness
+  gate excludes it). Mask values outside `{0.0, 1.0}` reject
+  (`InvalidMask`), validated BEFORE the empty short-circuit and
+  before any allocation or dispatch.
+- Empty contracts: zero `B`/`H`/`S`/`D` all produce the empty
+  output, allocated nothing (the reference validates then returns —
+  a `[0,1,u32::MAX,0]` shape no longer overflows the S^2 scratch).
+  Determinism: every kernel in the composition is fixed-order.
+  Equivalence class: Transcendental.
+
 ### Fixed — WGSL entry points named `main` failed on Metal
 
 - The Metal compile path looked up the pipeline function by the

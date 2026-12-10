@@ -117,7 +117,7 @@ impl Executable for Gather {
 /// same op name always read the same elements in the same sequence — which
 /// is what makes L0 trivially replayable even though nothing here
 /// accumulates.
-fn binary<O: crate::op::TensorOp>(
+pub(crate) fn binary<O: crate::op::TensorOp>(
     lhs: View<'_, f32>,
     rhs: View<'_, f32>,
     output: &mut [f32],

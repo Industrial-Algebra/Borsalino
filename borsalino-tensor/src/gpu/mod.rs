@@ -94,6 +94,20 @@
 //! - **subnormal results** — the pinned FTZ/DAZ seam (T2a): the GPU
 //!   may flush them; comparisons accept the flushed form.
 //!
+//! The composed `attention` (T3b) adds no new seam: every kernel it
+//! chains is one of the measured forms above, and its cross-door
+//! drift is the softmax seam flowing through the V contraction —
+//! 7.1e-7 relative worst measured (bound 1e-5), because the seam
+//! lands on already-small probability tails that the contraction
+//! averages down. Its exact steps (scale, GEMM, the
+//! `attention_mask` select, GEMM) carry no seam at all. The mask
+//! step REPLACES masked scores with exactly `f32::MIN` (not the
+//! candle/HF additive form — see `AttentionMask`'s docs): the
+//! fully-masked-row uniform guarantee is total for any score
+//! magnitudes, at the cost of one documented corner (a row whose
+//! every unmasked score is itself exactly `f32::MIN` softmaxes to
+//! uniform; no finite floor can close it).
+//!
 //! `layer_norm`'s mean (an add-only chain) and variance (one explicit
 //! `fma` request per term, both doors) are bit-exact accumulations;
 //! only the tails carry the seam — including at epsilon scale (the
@@ -535,6 +549,11 @@ impl BroadcastKernel for crate::ops::l0::BroadcastDiv {
     const BROADCAST_ENTRY: &'static str = "broadcast_div";
 }
 
+impl BroadcastKernel for crate::ops::l3::AttentionMask {
+    const BROADCAST_SOURCE: &'static str = kernels::BROADCAST_ATTENTION_MASK;
+    const BROADCAST_ENTRY: &'static str = "broadcast_attention_mask";
+}
+
 impl GpuKernel for crate::ops::l0::BroadcastDiv {
     const SOURCE: &'static str = kernels::DIV;
     const ENTRY: &'static str = "div";
@@ -919,6 +938,21 @@ impl<B: GpuBackend> TensorGpu<B> {
         Ok(result)
     }
 
+    /// Execute `attention_mask` (T3b) — `select(MASK_NEG, score,
+    /// mask != 0.0)`, broadcast-compatible (in the attention
+    /// composition: scores `[B,H,S,S]` against the `[B,1,1,S]` mask
+    /// re-view). Exact — no seam. The mask entry is truthy; the
+    /// `{0.0, 1.0}` restriction is attention's contract.
+    pub fn execute_attention_mask(
+        &self,
+        lhs: &[f32],
+        rhs: &[f32],
+        output_len: usize,
+        input_shapes: &[&Shape],
+    ) -> Result<Vec<f32>, TensorError> {
+        self.execute_binary::<crate::ops::l3::AttentionMask>(lhs, rhs, output_len, input_shapes)
+    }
+
     /// Execute `tanh` (T3a) — elementwise, the transcendental
     /// equivalence class (measured ulp bound, see the module docs).
     pub fn execute_tanh(
@@ -1225,6 +1259,15 @@ use crate::layout::Shape;
 impl GpuKernel for crate::ops::l3::Relu {
     const SOURCE: &'static str = kernels::RELU;
     const ENTRY: &'static str = "relu";
+
+    fn params(_input_shapes: &[&Shape]) -> Result<Vec<u32>, TensorError> {
+        Ok(Vec::new())
+    }
+}
+
+impl GpuKernel for crate::ops::l3::AttentionMask {
+    const SOURCE: &'static str = kernels::ATTENTION_MASK;
+    const ENTRY: &'static str = "attention_mask";
 
     fn params(_input_shapes: &[&Shape]) -> Result<Vec<u32>, TensorError> {
         Ok(Vec::new())

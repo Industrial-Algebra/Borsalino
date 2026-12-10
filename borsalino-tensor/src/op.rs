@@ -180,6 +180,11 @@ pub enum ShapeRule {
     /// Transpose of the trailing two axes: `[..., S, D]` ->
     /// `[..., D, S]` (any rank >= 2) (`transpose_last2`, T3a).
     TransposeLast2,
+    /// Scaled dot-product attention with key-padding mask (T3b, the
+    /// composed form): `Q [B,H,S,D]` + `K [B,H,S,D]` +
+    /// `V [B,H,S,D]` + mask `[B,S]` -> `[B,H,S,D]` (the self-attention
+    /// shape; the mask is the tokenizer's 0/1 form).
+    Attention,
 }
 
 impl ShapeRule {
@@ -198,6 +203,7 @@ impl ShapeRule {
             | ShapeRule::MatMul
             | ShapeRule::BatchedMatMul => 2,
             ShapeRule::LayerNorm => 3,
+            ShapeRule::Attention => 4,
         }
     }
 
@@ -228,6 +234,7 @@ impl ShapeRule {
             ShapeRule::BatchedMatMul => batched_matmul(op, inputs[0], inputs[1]),
             ShapeRule::LayerNorm => layer_norm(op, inputs[0], inputs[1], inputs[2]),
             ShapeRule::TransposeLast2 => transpose_last2(op, inputs[0]),
+            ShapeRule::Attention => attention(op, inputs),
         }
     }
 
@@ -520,6 +527,38 @@ fn transpose_last2(op: &'static str, input: &Shape) -> Result<Shape, TensorError
     let n = out.len();
     out.swap(n - 2, n - 1);
     Shape::new(&out)
+}
+
+/// `Q [B,H,S,D]` + `K [B,H,S,D]` + `V [B,H,S,D]` + mask `[B,S]` ->
+/// `[B,H,S,D]` (T3b, the composed self-attention form).
+///
+/// Q, K, and V must agree on every dimension (heads and sequences are
+/// not broadcast against each other — attention heads are distinct
+/// projections). The mask is rank 2 with the batch and sequence axes
+/// matching. Empty `B`/`H`/`S`/`D` are legal at the shape level: the
+/// composition's empty contracts (see the op docs) handle them.
+fn attention(op: &'static str, inputs: &[&Shape]) -> Result<Shape, TensorError> {
+    for (port, input) in inputs.iter().enumerate().take(3) {
+        expect_rank(op, port, input, 4)?;
+    }
+    expect_rank(op, 3, inputs[3], 2)?;
+    for (port, other) in [(1, 0), (2, 0)] {
+        if inputs[port].dims() != inputs[other].dims() {
+            return Err(TensorError::BatchDimensionMismatch {
+                op,
+                lhs: inputs[other].dims().to_vec(),
+                rhs: inputs[port].dims().to_vec(),
+            });
+        }
+    }
+    if inputs[3].dims()[0] != inputs[0].dims()[0] || inputs[3].dims()[1] != inputs[0].dims()[2] {
+        return Err(TensorError::BroadcastIncompatible {
+            op,
+            lhs: inputs[0].dims().to_vec(),
+            rhs: inputs[3].dims().to_vec(),
+        });
+    }
+    Ok(inputs[0].clone())
 }
 
 /// Check that an operand has AT LEAST the rank its port requires

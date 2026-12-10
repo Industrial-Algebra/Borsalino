@@ -59,6 +59,22 @@ fn add(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 "#;
 
+/// Attention-mask select for same-shape operands (T3b): the
+/// elementwise arm of `attention_mask` — `select(MASK_NEG, lhs,
+/// rhs != 0.0)`. Bindings: lhs, rhs, output.
+pub const ATTENTION_MASK: &str = r#"
+@group(0) @binding(0) var<storage, read> lhs: array<f32>;
+@group(0) @binding(1) var<storage, read> rhs: array<f32>;
+@group(0) @binding(2) var<storage, read_write> output: array<f32>;
+
+@compute @workgroup_size(256)
+fn attention_mask(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let i = gid.x;
+    if (i >= arrayLength(&output)) { return; }
+    output[i] = select(-3.4028234663852886e38, lhs[i], rhs[i] != 0.0);
+}
+"#;
+
 /// `mul(a, b)` for same-shape operands (T2a; broadcast variants are T2b).
 /// Bindings: lhs, rhs, output.
 pub const MUL: &str = r#"
@@ -203,6 +219,15 @@ pub const BROADCAST_MUL: &str = BROADCAST_KERNEL!(broadcast_mul, "a * b");
 /// Broadcast `div` (same body, `a / b`; division by zero passes IEEE
 /// `inf`/`NaN` through — T0's deliberate contract).
 pub const BROADCAST_DIV: &str = BROADCAST_KERNEL!(broadcast_div, "a / b");
+/// Broadcast attention-mask select (T3b): `select(MASK_NEG, a, b !=
+/// 0.0)` — the score survives a nonzero mask entry, else becomes
+/// exactly `f32::MIN` (the literal is `f32::MIN` in decimal; any
+/// within-half-ulp decimal rounds to it). Replacement, not addition —
+/// see the op docs.
+pub const BROADCAST_ATTENTION_MASK: &str = BROADCAST_KERNEL!(
+    broadcast_attention_mask,
+    "select(-3.4028234663852886e38, a, b != 0.0)"
+);
 
 /// `sum` (T2b): full reduction to a scalar, strictly sequential
 /// left-to-right — one invocation, `workgroup_size(1)`. Bindings:
