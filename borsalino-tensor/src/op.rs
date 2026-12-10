@@ -180,7 +180,7 @@ pub enum ShapeRule {
     /// Transpose of the trailing two axes: `[..., S, D]` ->
     /// `[..., D, S]` (any rank >= 2) (`transpose_last2`, T3a).
     TransposeLast2,
-    /// Scaled dot-product attention with additive mask (T3b, the
+    /// Scaled dot-product attention with key-padding mask (T3b, the
     /// composed form): `Q [B,H,S,D]` + `K [B,H,S,D]` +
     /// `V [B,H,S,D]` + mask `[B,S]` -> `[B,H,S,D]` (the self-attention
     /// shape; the mask is the tokenizer's 0/1 form).

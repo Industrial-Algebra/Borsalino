@@ -231,7 +231,7 @@ impl TensorOp for TransposeLast2 {
     const SHAPE_RULE: ShapeRule = ShapeRule::TransposeLast2;
 }
 
-/// Scaled dot-product attention with additive mask, composed from the
+/// Scaled dot-product attention with key-padding mask, composed from the
 /// L0–L2 ops (T3b, handover §3 L3 — the composed form first; the fused
 /// 4-D kernel is T3c).
 ///

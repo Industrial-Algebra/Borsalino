@@ -802,7 +802,7 @@ impl<B: GpuBackend> GpuTensor<B> {
         self.binary::<crate::ops::l3::AttentionMask>(mask)
     }
 
-    /// Scaled dot-product attention with additive mask (T3b) — the
+    /// Scaled dot-product attention with key-padding mask (T3b) — the
     /// composed form on the typed door. `self` is `Q [B,H,S,D]`;
     /// `k` and `v` are `[B,H,S,D]`; `mask` is the fleet-native
     /// `[B,S]` 0/1 form (the tokenizer's, the same one `masked_mean`
