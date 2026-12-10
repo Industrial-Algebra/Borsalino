@@ -209,6 +209,27 @@ impl Executable for crate::ops::l3::TransposeLast2 {
     }
 }
 
+impl Executable for crate::ops::l3::AttentionMask {
+    /// The scores view and the 0/1 mask view (broadcast-compatible).
+    type Operands<'a> = (View<'a, f32>, View<'a, f32>);
+    type Output = f32;
+
+    /// The select — exact, bit-exact cross-door by construction (see
+    /// the op docs for why replace, not the additive form).
+    fn execute(
+        (scores, mask): (View<'_, f32>, View<'_, f32>),
+        output: &mut [f32],
+    ) -> Result<(), TensorError> {
+        crate::cpu::l0::binary::<Self>(scores, mask, output, |score, m| {
+            if m != 0.0 {
+                score
+            } else {
+                crate::ops::l3::MASK_NEG
+            }
+        })
+    }
+}
+
 impl Executable for crate::ops::l3::Attention {
     /// The Q, K, V views (`[B,H,S,D]`, port order) and the `[B,S]`
     /// 0/1 mask view.
@@ -234,6 +255,29 @@ impl Executable for crate::ops::l3::Attention {
         require_finite::<Self>(1, k.data)?;
         require_finite::<Self>(2, v.data)?;
         require_finite::<Self>(3, mask.data)?;
+        // The mask is the tokenizer's 0/1 form — validate BEFORE any
+        // other work so a rejected call leaves the output untouched
+        // and every path (including the empty short-circuit below)
+        // sees the same contract (r1 #81 P1).
+        for (index, &m) in mask.data.iter().enumerate() {
+            if !(m == 0.0 || m == 1.0) {
+                return Err(TensorError::InvalidMask {
+                    op: <Self as crate::op::TensorOp>::NAME,
+                    port: 3,
+                    index,
+                    value_bits: m.to_bits(),
+                });
+            }
+        }
+
+        // Empty outputs (a zero B, H, S, or D) write nothing — and
+        // must not allocate: the S-by-S softmax scratch alone can
+        // overflow capacity on a huge-but-empty shape like
+        // `[0, 1, u32::MAX, 0]` (r1 #81 P1). Validation above has
+        // already run; the empty result is `Ok` with nothing written.
+        if output.is_empty() {
+            return Ok(());
+        }
 
         let dims = q.layout.shape().dims();
         let (b, h, s, d) = (
@@ -242,10 +286,6 @@ impl Executable for crate::ops::l3::Attention {
             dims[2] as usize,
             dims[3] as usize,
         );
-        // Empty outputs (a zero B, H, S, or D) write nothing — every
-        // loop below has an empty trip count. A zero D leaves the
-        // score accumulators at 0.0 (the T2c empty-contraction
-        // contract) and the output loop empty.
         let scale = 1.0 / (d as f32).sqrt();
 
         // Step 1 — the scale, applied once to Q (a plain multiply:
@@ -277,16 +317,15 @@ impl Executable for crate::ops::l3::Attention {
                         scores[i * s + j] = acc;
                     }
                 }
-                // Step 3 — the additive mask (select(+0.0, MASK_NEG,
-                // m != 0.0)): exact arithmetic.
+                // Step 3 — the mask step: REPLACE each masked score
+                // with exactly MASK_NEG (select semantics; see the
+                // AttentionMask docs for why replace, not add).
                 let mask_base = bb * s;
                 for i in 0..s {
                     for j in 0..s {
-                        scores[i * s + j] += if mask.data[mask_base + j] != 0.0 {
-                            0.0
-                        } else {
-                            crate::ops::l3::MASK_NEG
-                        };
+                        if mask.data[mask_base + j] == 0.0 {
+                            scores[i * s + j] = crate::ops::l3::MASK_NEG;
+                        }
                     }
                 }
                 // Step 4 — softmax over the trailing axis, the T3a

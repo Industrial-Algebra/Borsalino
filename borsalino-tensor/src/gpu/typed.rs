@@ -791,6 +791,17 @@ impl<B: GpuBackend> GpuTensor<B> {
         GpuTensor::wrap_output(&self.ctx, out_buf, out_shape)
     }
 
+    /// The attention mask step (T3b): `select(MASK_NEG, self, mask !=
+    /// 0.0)` with NumPy broadcasting — a score survives a nonzero
+    /// mask entry, else becomes exactly `f32::MIN`. In the attention
+    /// composition the mask is `[B,1,1,S]` (the `[B,S]` tokenizer mask
+    /// re-viewed). Exact — no seam. The mask entry is truthy here;
+    /// the `{0.0, 1.0}` restriction is [`Self::attention`]'s
+    /// contract, validated on the host slice there.
+    pub fn attention_mask(&self, mask: &GpuTensorRef<'_>) -> Result<GpuTensor<B>, TensorError> {
+        self.binary::<crate::ops::l3::AttentionMask>(mask)
+    }
+
     /// Scaled dot-product attention with additive mask (T3b) — the
     /// composed form on the typed door. `self` is `Q [B,H,S,D]`;
     /// `k` and `v` are `[B,H,S,D]`; `mask` is the fleet-native
@@ -802,10 +813,11 @@ impl<B: GpuBackend> GpuTensor<B> {
     /// The composition (see [`crate::ops::l3::Attention`] for the full
     /// contract): host-computed `scale = 1/sqrt(D)` applied once to `Q`
     /// as a `[1]`-broadcast multiply; `scores = Q_scaled · K^T` via
-    /// `transpose_last2` + `batched_matmul`; the additive mask built
-    /// host-side as `[B,1,1,S]` (`select(+0.0, MASK_NEG, m != 0.0)`)
-    /// and broadcast-added; `softmax` over the trailing axis; `probs ·
-    /// V` via `batched_matmul`. Two `[B,H,S,S]` intermediates live on
+    /// `transpose_last2` + `batched_matmul`; the mask step
+    /// ([`attention_mask`]: the `[B,S]` mask re-viewed `[B,1,1,S]`,
+    /// REPLACING masked scores with exactly `f32::MIN`);
+    /// `softmax` over the trailing axis; `probs · V` via
+    /// `batched_matmul`. Two `[B,H,S,S]` intermediates live on
     /// the device — the fused T3c kernel removes them.
     ///
     /// Every kernel in the chain is a fixed-order form, so the
@@ -850,13 +862,9 @@ impl<B: GpuBackend> GpuTensor<B> {
             &[self.len(), k.len(), v.len(), mask.len()],
             self.len(),
         )?;
-        if out_shape.element_count() == 0 {
-            return GpuTensor::empty(&self.ctx, out_shape);
-        }
-        // Empty S with nonzero output is impossible (S is in the
-        // output); the softmax's EmptyTrailingAxis rejection cannot
-        // fire through this path — the short-circuit above covers
-        // every empty case.
+        // The {0.0, 1.0} restriction runs BEFORE the empty
+        // short-circuit (r1 #81 P1: an empty output — e.g. D=0 — with
+        // a mask slice holding 0.5 must still reject).
         for (i, &m) in mask.iter().enumerate() {
             if !(m == 0.0 || m == 1.0) {
                 return Err(TensorError::InvalidMask {
@@ -867,6 +875,13 @@ impl<B: GpuBackend> GpuTensor<B> {
                 });
             }
         }
+        if out_shape.element_count() == 0 {
+            return GpuTensor::empty(&self.ctx, out_shape);
+        }
+        // Empty S with nonzero output is impossible (S is in the
+        // output); the softmax's EmptyTrailingAxis rejection cannot
+        // fire through this path — the short-circuit above covers
+        // every empty case.
         // Step 1 — the scale, applied once (host expression identical
         // to the CPU reference's; no GPU seam in a host scalar).
         let scale = 1.0 / (d as f32).sqrt();
@@ -875,19 +890,14 @@ impl<B: GpuBackend> GpuTensor<B> {
         // Step 2 — scores = Q_scaled · K^T.
         let k_t = k.transpose_last2()?;
         let mut scores = q_scaled.batched_matmul(&k_t.as_ref())?;
-        // Step 3 — the additive mask, built host-side and uploaded
-        // (the [B,S] mask is tiny; the additive form is exact).
-        let mut additive = vec![0.0f32; b * s];
-        for (i, &m) in mask.iter().enumerate() {
-            additive[i] = if m != 0.0 {
-                0.0
-            } else {
-                crate::ops::l3::MASK_NEG
-            };
-        }
-        let additive_shape = Shape::new(&[b as u32, 1, 1, s as u32])?;
-        let additive_t = GpuTensor::from_host(&self.ctx, &additive, &additive_shape)?;
-        scores = scores.add(&additive_t.as_ref())?;
+        // Step 3 — the mask step: the [B,S] host mask re-viewed as
+        // [B,1,1,S] (identical row-major bytes) and uploaded; the
+        // select REPLACES masked scores with exactly MASK_NEG —
+        // replace, not add, is what makes the fully-masked-row
+        // guarantee total (see the AttentionMask docs).
+        let mask_shape_4d = Shape::new(&[b as u32, 1, 1, s as u32])?;
+        let mask_t = GpuTensor::from_host(&self.ctx, mask, &mask_shape_4d)?;
+        scores = scores.attention_mask(&mask_t.as_ref())?;
         // Step 4 — softmax over the trailing (key) axis.
         let probs = scores.softmax()?;
         // Step 5 — out = probs · V.

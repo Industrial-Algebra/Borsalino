@@ -1216,3 +1216,95 @@ fn typed_attention_empty_contracts() {
         assert_eq!(got.to_host().expect("rb").len(), n);
     }
 }
+
+// ── T3b r1: the mask step + the reviewer's P1 cases on the GPU door ──
+
+#[test]
+#[serial_test::serial]
+fn typed_attention_mask_matches_harness_bit_exact() {
+    let Some(backend) = gpu() else { return };
+    let ctx = TensorGpu::new(backend).into_shared();
+    // scores [1,2,3,3] against the [B,1,1,S] mask re-view.
+    let scores: Vec<f32> = (0..18).map(|i| i as f32 * 0.7 - 6.0).collect();
+    let mask = vec![0.0f32, 1.0, 0.0];
+    let s_shape = Shape::new(&[1, 2, 3, 3]).expect("fixture");
+    let m_shape = Shape::new(&[1, 1, 1, 3]).expect("fixture");
+    let s_t = GpuTensor::from_host(&ctx, &scores, &s_shape).expect("upload");
+    let m_t = GpuTensor::from_host(&ctx, &mask, &m_shape).expect("upload");
+    let got = s_t
+        .attention_mask(&m_t.as_ref())
+        .expect("mask step")
+        .to_host()
+        .expect("rb");
+    let want = ctx
+        .execute_attention_mask(&scores, &mask, scores.len(), &[&s_shape, &m_shape])
+        .expect("harness");
+    assert_eq!(bits(&got), bits(&want));
+    // The masked columns are exactly f32::MIN, unmasked bit-identical.
+    for idx in 0..18 {
+        let j = idx % 3;
+        assert_eq!(
+            got[idx].to_bits(),
+            if j == 1 {
+                scores[idx].to_bits()
+            } else {
+                f32::MIN.to_bits()
+            }
+        );
+    }
+}
+
+#[test]
+#[serial_test::serial]
+fn typed_attention_extreme_scores_keep_the_mask_guarantees() {
+    // r1 #81 P1, the three reviewer cases, through the composed door.
+    let Some(backend) = gpu() else { return };
+    let ctx = TensorGpu::new(backend).into_shared();
+    let dims = [1u32, 1, 2, 1];
+    let shape = Shape::new(&dims).expect("fixture");
+    let q = vec![1.0f32, 1.0];
+    let v = vec![2.0f32, 6.0];
+    let run = |k: &[f32], mask: &[f32]| -> Vec<f32> {
+        let q_t = GpuTensor::from_host(&ctx, &q, &shape).expect("upload");
+        let k_t = GpuTensor::from_host(&ctx, k, &shape).expect("upload");
+        let v_t = GpuTensor::from_host(&ctx, &v, &shape).expect("upload");
+        q_t.attention(&k_t, &v_t, mask)
+            .expect("attention")
+            .to_host()
+            .expect("rb")
+    };
+    // Case A — fully masked with a huge K: uniform (replace, not add).
+    let out = run(&[0.0, 1e38], &[0.0, 0.0]);
+    assert_eq!(out, vec![4.0, 4.0]);
+    // Case C — fully masked with huge negative K: uniform, no NaN.
+    let out = run(&[-1e38, -1e38], &[0.0, 0.0]);
+    assert!(out.iter().all(|x| x.is_finite()));
+    assert_eq!(out, vec![4.0, 4.0]);
+    // Case B — the unmasked score IS the floor: the documented corner
+    // (softmax([MIN, MIN]) is uniform; no finite floor can close it).
+    let out = run(&[f32::MIN, 0.0], &[1.0, 0.0]);
+    assert_eq!(out, vec![4.0, 4.0]);
+}
+
+#[test]
+#[serial_test::serial]
+fn typed_attention_validates_the_mask_before_the_empty_return() {
+    // r1 #81 P1: D=0 makes the OUTPUT empty — the mask slice is still
+    // B*S long and must be validated BEFORE the short-circuit.
+    let Some(backend) = gpu() else { return };
+    let ctx = TensorGpu::new(backend).into_shared();
+    let dims = [2u32, 1, 3, 0];
+    let shape = Shape::new(&dims).expect("fixture");
+    let q = vec![0.0f32; 0];
+    let k = vec![0.0f32; 0];
+    let v = vec![0.0f32; 0];
+    let q_t = GpuTensor::from_host(&ctx, &q, &shape).expect("upload");
+    let k_t = GpuTensor::from_host(&ctx, &k, &shape).expect("upload");
+    let v_t = GpuTensor::from_host(&ctx, &v, &shape).expect("upload");
+    match q_t.attention(&k_t, &v_t, &[1.0, 1.0, 0.5, 1.0, 1.0, 1.0]) {
+        Err(TensorError::InvalidMask { op, index, .. }) => {
+            assert_eq!((op, index), ("attention", 2));
+        }
+        other => panic!("expected InvalidMask, got {other:?}"),
+    }
+}

@@ -731,3 +731,176 @@ fn attention_writes_nothing_on_empty_shapes() {
         }
     }
 }
+
+// ── T3b r1: the mask step + the reviewer's P1 cases ─────────────────
+
+use borsalino_tensor::ops::l3::AttentionMask;
+
+#[test]
+fn attention_mask_selects_exactly() {
+    // scores [1,2,3,3] against mask [1,1,1,3] (the [B,1,1,S]
+    // broadcast form): unmasked scores pass through bit-identically,
+    // masked ones become exactly f32::MIN.
+    let scores: Vec<f32> = (0..18).map(|i| i as f32 * 0.7 - 6.0).collect();
+    // Poison the values that WILL be masked: an additive design would
+    // add; a replace design ignores the original entirely.
+    let mut scores = scores;
+    for hh in 0..2 {
+        for i in 0..3 {
+            let j = if i == 1 { 2 } else { 0 }; // masked columns
+            scores[(hh * 3 + i) * 3 + j] = 1e38;
+        }
+    }
+    let mask = vec![0.0f32, 1.0, 0.0]; // [1,1,1,3]
+    let s_shape = f32_layout(&[1, 2, 3, 3]);
+    let m_shape = f32_layout(&[1, 1, 1, 3]);
+    let mut out = vec![SENTINEL; 18];
+    AttentionMask::execute((view(&s_shape, &scores), view(&m_shape, &mask)), &mut out).unwrap();
+    for hh in 0..2 {
+        for i in 0..3 {
+            for j in 0..3 {
+                let got = out[(hh * 3 + i) * 3 + j];
+                let want = if j == 1 {
+                    scores[(hh * 3 + i) * 3 + j]
+                } else {
+                    MASK_NEG
+                };
+                assert_eq!(got.to_bits(), want.to_bits());
+            }
+        }
+    }
+}
+
+#[test]
+fn attention_mask_rejects_nonfinite_scores() {
+    let mut scores = vec![0.0f32; 4];
+    scores[2] = f32::INFINITY;
+    let s_shape = f32_layout(&[2, 2]);
+    let m_shape = f32_layout(&[2, 2]);
+    let err = AttentionMask::execute(
+        (view(&s_shape, &scores), view(&m_shape, &[1.0; 4])),
+        &mut [SENTINEL; 4],
+    )
+    .unwrap_err();
+    assert!(matches!(
+        err,
+        TensorError::NonFiniteInput {
+            op: "attention_mask",
+            port: 0,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn attention_extreme_scores_keep_the_mask_guarantees() {
+    // r1 #81 P1: the three reviewer cases. B=H=1, S=2, D=1, Q=[1,1],
+    // V=[2,6] — scale 1, scores are the raw products.
+    let q = vec![1.0f32, 1.0];
+    let v = vec![2.0f32, 6.0];
+    let run = |k: &[f32], mask: &[f32]| -> Vec<f32> {
+        let shapes = [f32_layout(&[1, 1, 2, 1]), f32_layout(&[1, 1, 2, 1])];
+        let m = f32_layout(&[1, 2]);
+        let mut out = vec![SENTINEL; 2];
+        Attention::execute(
+            (
+                view(&shapes[0], &q),
+                view(&shapes[1], k),
+                view(&shapes[1], &v),
+                view(&m, mask),
+            ),
+            &mut out,
+        )
+        .expect("attention");
+        out
+    };
+    // Case A — K=[0, 1e38], mask=[0,0] (fully masked): every score is
+    // REPLACED by MIN, so the row is uniform regardless of the huge
+    // raw score (the additive form left 1e38 + MIN well above MIN and
+    // produced a non-uniform row).
+    let out = run(&[0.0, 1e38], &[0.0, 0.0]);
+    assert_eq!(out, vec![4.0, 4.0], "fully masked with huge K: uniform");
+    // Case C — K=[-1e38, -1e38], mask=[0,0]: the additive form
+    // overflowed MIN + -1e38 to -inf and produced NaN; replace is
+    // uniform.
+    let out = run(&[-1e38, -1e38], &[0.0, 0.0]);
+    assert!(out.iter().all(|x| x.is_finite()), "no NaN");
+    assert_eq!(
+        out,
+        vec![4.0, 4.0],
+        "fully masked with huge negative K: uniform"
+    );
+    // Case B — K=[MIN, 0], mask=[1,0]: the UNMASKED score is itself
+    // exactly MIN, indistinguishable from the floor. The row
+    // softmax([MIN, MIN]) IS uniform — the documented corner (see the
+    // Attention contract: no finite floor can close it).
+    let out = run(&[f32::MIN, 0.0], &[1.0, 0.0]);
+    assert_eq!(
+        out,
+        vec![4.0, 4.0],
+        "unmasked score == floor: the documented corner"
+    );
+}
+
+#[test]
+fn attention_rejects_nonbinary_masks_before_any_work() {
+    // r1 #81 P1: Q=K=[0,0], V=[2,6], mask=[1, 0.5] — InvalidMask at
+    // index 1, BEFORE the output is touched.
+    let shapes = [f32_layout(&[1, 1, 2, 1]), f32_layout(&[1, 1, 2, 1])];
+    let m = f32_layout(&[1, 2]);
+    let mut out = vec![SENTINEL; 2];
+    let err = Attention::execute(
+        (
+            view(&shapes[0], &[0.0, 0.0]),
+            view(&shapes[1], &[0.0, 0.0]),
+            view(&shapes[1], &[2.0, 6.0]),
+            view(&m, &[1.0, 0.5]),
+        ),
+        &mut out,
+    )
+    .unwrap_err();
+    match err {
+        TensorError::InvalidMask {
+            op,
+            port,
+            index,
+            value_bits,
+        } => {
+            assert_eq!((op, port, index), ("attention", 3, 1));
+            assert_eq!(f32::from_bits(value_bits), 0.5);
+        }
+        other => panic!("expected InvalidMask, got {other:?}"),
+    }
+    // The output is untouched (validation precedes all work).
+    assert_eq!(out, vec![SENTINEL; 2]);
+}
+
+#[test]
+fn attention_huge_but_empty_shape_is_ok_without_panic() {
+    // r1 #81 P1: [0, 1, u32::MAX, 0] — the output is empty, but the
+    // S-by-S softmax scratch alone would overflow capacity if
+    // allocated. Validation runs, then the empty short-circuit.
+    let n = 0usize;
+    let q = vec![0.0f32; n];
+    let k = vec![0.0f32; n];
+    let v = vec![0.0f32; n];
+    let mask = vec![1.0f32; 0];
+    let shapes = [
+        f32_layout(&[0, 1, u32::MAX, 0]),
+        f32_layout(&[0, 1, u32::MAX, 0]),
+        f32_layout(&[0, 1, u32::MAX, 0]),
+        f32_layout(&[0, u32::MAX]),
+    ];
+    let mut out: Vec<f32> = Vec::new();
+    Attention::execute(
+        (
+            view(&shapes[0], &q),
+            view(&shapes[1], &k),
+            view(&shapes[2], &v),
+            view(&shapes[3], &mask),
+        ),
+        &mut out,
+    )
+    .expect("empty attention is Ok");
+    assert!(out.is_empty());
+}
