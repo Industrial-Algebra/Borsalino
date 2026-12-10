@@ -50,6 +50,32 @@ pub enum OpLevel {
     L3,
 }
 
+/// How a kernel's output compares to the CPU reference (T3, handover
+/// §5's tolerance classes).
+///
+/// Determinism ([`DeterminismClass`]) and equivalence are separate
+/// contracts: determinism is repeat-dispatch bit-for-bit on one door;
+/// equivalence is cross-door. Every op through T2c was linear, so
+/// cross-door comparison was exact by construction. L3 introduces
+/// transcendental functions, where the WGSL intrinsics and CPU `libm`
+/// are different implementations of the same function — the operator
+/// settled the design 2026-12-04: **measured-ulp tolerance** (the T2b
+/// `div`/`sqrt` doctrine, extended to the transcendental seams).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EquivalenceClass {
+    /// Bit-identical cross-door: both doors evaluate the same
+    /// single-rounded `fma`/arithmetic chain (the linear class — every
+    /// op through T2c, and pure permutations like `transpose`).
+    Exact,
+    /// Ulp-bounded at transcendental seams: the GPU's intrinsics
+    /// (`exp`, `tanh`) and the CPU's `libm` implementations differ by
+    /// measured ulp distances (pinned per seam by the `gpu_l3` probe
+    /// tests on real hardware, the T2b discipline). Accumulations are
+    /// still bit-exact where the op requests `fma` on both doors; NaN
+    /// compares by class; subnormals per the pinned FTZ/DAZ seam.
+    Transcendental,
+}
+
 /// The determinism a kernel must prove (handover §5).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DeterminismClass {
@@ -146,6 +172,14 @@ pub enum ShapeRule {
     /// Batched 4-D GEMM: `[B,H,S,D] x [B,H,D,T]` -> `[B,H,S,T]`
     /// (`batched_matmul`).
     BatchedMatMul,
+    /// Trailing-axis normalization with affine: values `[..., D]` (any
+    /// rank >= 1) + weight `[D]` + bias `[D]` -> the values' shape
+    /// (`layer_norm`, T3a). A zero trailing dimension rejects: the
+    /// statistics of an empty axis are not a contract value.
+    LayerNorm,
+    /// Transpose of the trailing two axes: `[..., S, D]` ->
+    /// `[..., D, S]` (any rank >= 2) (`transpose_last2`, T3a).
+    TransposeLast2,
 }
 
 impl ShapeRule {
@@ -156,12 +190,14 @@ impl ShapeRule {
             ShapeRule::Identity
             | ShapeRule::FullReduction
             | ShapeRule::RowReduction
-            | ShapeRule::Transpose2D => 1,
+            | ShapeRule::Transpose2D
+            | ShapeRule::TransposeLast2 => 1,
             ShapeRule::Broadcast
             | ShapeRule::RowSelect
             | ShapeRule::MaskedPool
             | ShapeRule::MatMul
             | ShapeRule::BatchedMatMul => 2,
+            ShapeRule::LayerNorm => 3,
         }
     }
 
@@ -190,6 +226,8 @@ impl ShapeRule {
             ShapeRule::MaskedPool => masked_pool(op, inputs[0], inputs[1]),
             ShapeRule::MatMul => matmul(op, inputs[0], inputs[1]),
             ShapeRule::BatchedMatMul => batched_matmul(op, inputs[0], inputs[1]),
+            ShapeRule::LayerNorm => layer_norm(op, inputs[0], inputs[1], inputs[2]),
+            ShapeRule::TransposeLast2 => transpose_last2(op, inputs[0]),
         }
     }
 
@@ -235,6 +273,11 @@ pub trait TensorOp {
     const OUTPUT: PortSpec;
     /// The determinism class a T2 kernel must prove for this op.
     const DETERMINISM: DeterminismClass;
+    /// How the kernel's output compares to the CPU reference
+    /// (T3, handover §5): exact for the linear class, ulp-bounded at
+    /// transcendental seams for activations. Defaults to exact —
+    /// overriding it is a declaration, reviewed like any contract.
+    const EQUIVALENCE: EquivalenceClass = EquivalenceClass::Exact;
     /// The op's output-shape relation.
     const SHAPE_RULE: ShapeRule;
 
@@ -425,6 +468,78 @@ fn expect_rank(
                 3 => "rank 3",
                 4 => "rank 4",
                 _ => "rank",
+            },
+            got: shape.rank(),
+        })
+    }
+}
+
+/// Values `[..., D]` + weight `[D]` + bias `[D]` -> the values' shape.
+///
+/// Any rank >= 1 for the values; the weight and bias are rank 1 with the
+/// values' trailing dimension. A zero trailing dimension rejects
+/// (`EmptyTrailingAxis`): the mean and variance of an empty axis are
+/// undefined, and unlike a reduction there is no identity value to
+/// return — every output element needs the statistics. An empty LEADING
+/// shape (`[0, D]`) is fine: no rows, no elements, no dispatch.
+fn layer_norm(
+    op: &'static str,
+    values: &Shape,
+    weight: &Shape,
+    bias: &Shape,
+) -> Result<Shape, TensorError> {
+    expect_rank_min(op, 0, values, 1)?;
+    expect_rank(op, 1, weight, 1)?;
+    expect_rank(op, 2, bias, 1)?;
+    let d = *values.dims().last().expect("rank >= 1 checked");
+    if d == 0 {
+        return Err(TensorError::EmptyTrailingAxis { op });
+    }
+    if weight.dims() != [d] {
+        return Err(TensorError::InnerDimensionMismatch {
+            op,
+            lhs: d,
+            rhs: weight.dims()[0],
+        });
+    }
+    if bias.dims() != [d] {
+        return Err(TensorError::InnerDimensionMismatch {
+            op,
+            lhs: d,
+            rhs: bias.dims()[0],
+        });
+    }
+    Ok(values.clone())
+}
+
+/// `[..., S, D]` -> `[..., D, S]` (any rank >= 2).
+fn transpose_last2(op: &'static str, input: &Shape) -> Result<Shape, TensorError> {
+    expect_rank_min(op, 0, input, 2)?;
+    let dims = input.dims();
+    let mut out = dims.to_vec();
+    let n = out.len();
+    out.swap(n - 2, n - 1);
+    Shape::new(&out)
+}
+
+/// Check that an operand has AT LEAST the rank its port requires
+/// (ops whose leading axes are arbitrary).
+fn expect_rank_min(
+    op: &'static str,
+    port: usize,
+    shape: &Shape,
+    expected: usize,
+) -> Result<(), TensorError> {
+    if shape.rank() >= expected {
+        Ok(())
+    } else {
+        Err(TensorError::RankMismatch {
+            op,
+            port,
+            expected: match expected {
+                1 => "rank 1 or more",
+                2 => "rank 2 or more",
+                _ => unreachable!("expect_rank_min is called with 1 or 2"),
             },
             got: shape.rank(),
         })
