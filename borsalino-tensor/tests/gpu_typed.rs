@@ -1375,6 +1375,52 @@ fn typed_attention_fused_is_bit_exact_with_composed() {
             .expect("rb");
         assert_eq!(bits(&fused), bits(&again));
     }
+
+    // r1 #82 P1 — the signed-zero fixture: the first output term is
+    // `fma(p0, v, 0.0)`, which rounds the SUM; with p0 = 1.0 and
+    // v = -0.0 the sum is +0.0 — a bare `p0 * v` multiply would store
+    // -0.0 and break bit-exactness. Q=K=0 makes every score 0, the
+    // row max 0, every exp 1, and p0 = 1/1 exactly.
+    {
+        let dims = [1u32, 1, 1, 1];
+        let shape = Shape::new(&dims).expect("fixture");
+        let q_t = GpuTensor::from_host(&ctx, &[0.0], &shape).expect("upload");
+        let k_t = GpuTensor::from_host(&ctx, &[0.0], &shape).expect("upload");
+        let v_t = GpuTensor::from_host(&ctx, &[-0.0], &shape).expect("upload");
+        let composed = q_t
+            .attention(&k_t, &v_t, &[1.0])
+            .expect("composed")
+            .to_host()
+            .expect("rb");
+        let fused = q_t
+            .attention_fused(&k_t, &v_t, &[1.0])
+            .expect("fused")
+            .to_host()
+            .expect("rb");
+        assert_eq!(bits(&composed), bits(&fused));
+        // The composed path's answer is +0.0 (bit pattern 0) — the
+        // first fma rounds -0.0 + 0.0 up to +0.0.
+        assert_eq!(composed[0].to_bits(), 0, "first term must be +0.0");
+        // And a mixed ±0 / nonzero V row through both doors.
+        let dims = [1u32, 1, 3, 1];
+        let shape = Shape::new(&dims).expect("fixture");
+        let q_t = GpuTensor::from_host(&ctx, &[0.0; 3], &shape).expect("upload");
+        let k_t = GpuTensor::from_host(&ctx, &[0.0; 3], &shape).expect("upload");
+        let v_t = GpuTensor::from_host(&ctx, &[-0.0, 3.0, -5.0], &shape).expect("upload");
+        let composed = q_t
+            .attention(&k_t, &v_t, &[1.0, 1.0, 1.0])
+            .expect("composed")
+            .to_host()
+            .expect("rb");
+        let fused = q_t
+            .attention_fused(&k_t, &v_t, &[1.0, 1.0, 1.0])
+            .expect("fused")
+            .to_host()
+            .expect("rb");
+        assert_eq!(bits(&composed), bits(&fused));
+        // Uniform probs (all scores 0): out = (v0+v1+v2)/3 — the
+        // -0.0 + 3.0 chain must match door-for-door.
+    }
 }
 
 #[test]

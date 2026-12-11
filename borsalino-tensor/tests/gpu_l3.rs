@@ -897,6 +897,46 @@ fn fused_attention_mask_contracts() {
 
 #[test]
 #[serial_test::serial]
+fn fused_attention_harness_validates_the_mask() {
+    // r1 #82 P1: the harness entry previously trusted mask values
+    // the typed door rejects — and its empty short-circuit bypassed
+    // even that. Both rejections now fire BEFORE the empty return.
+    let Some(backend) = gpu() else { return };
+    let ctx = TensorGpu::new(backend).into_shared();
+    let dims = [1u32, 1, 2, 0]; // D=0: empty output
+    let shape = Shape::new(&dims).expect("fixture");
+    let mask_shape = Shape::new(&[1u32, 2]).expect("fixture");
+    match ctx.execute_attention(
+        &[],
+        &[],
+        &[],
+        &[1.0, 0.5],
+        &[&shape, &shape, &shape, &mask_shape],
+    ) {
+        Err(TensorError::InvalidMask { op, index, .. }) => {
+            assert_eq!((op, index), ("attention", 1));
+        }
+        other => panic!("expected InvalidMask on the empty shape, got {other:?}"),
+    }
+    // Nonempty: the same rejection (a 0.5 mask is not truthy-trusted).
+    let dims = [1u32, 1, 2, 1];
+    let shape = Shape::new(&dims).expect("fixture");
+    match ctx.execute_attention(
+        &[1.0, 1.0],
+        &[0.5, -0.5],
+        &[2.0, 6.0],
+        &[1.0, 0.5],
+        &[&shape, &shape, &shape, &mask_shape],
+    ) {
+        Err(TensorError::InvalidMask { op, index, .. }) => {
+            assert_eq!((op, index), ("attention", 1));
+        }
+        other => panic!("expected InvalidMask on the nonempty shape, got {other:?}"),
+    }
+}
+
+#[test]
+#[serial_test::serial]
 fn fused_attention_perf_smoke_vs_composed() {
     // NOT a gate — a recorded smoke measurement. T4 owns the real
     // perf gates; this prints the composed-vs-fused wall-clock ratio

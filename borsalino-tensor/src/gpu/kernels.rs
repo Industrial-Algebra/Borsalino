@@ -634,15 +634,20 @@ fn attention(@builtin(global_invocation_id) gid: vec3<u32>) {
     // runtime-sized private arrays to cache the row's probs, so a
     // d-outer form would pay D× the exps (the first draft's 4×-slower
     // mistake); the j-outer RMW keeps the row's D-float line hot in L1
-    // instead. The j = 0 term peels out of the loop as an
-    // initialization: `fma(p, v, 0.0) == round(p·v) == p * v`
-    // bit-for-bit, so no zero-init buffer is needed.
+    // instead. The j = 0 term peels out of the loop as the
+    // initialization, written as an EXPLICIT fma against 0.0 — NOT a
+    // bare multiply: `fma(p, v, 0.0)` rounds the SUM `p·v + 0.0`,
+    // and opposite-signed zeros sum to +0.0 under round-to-nearest,
+    // so a `p * v` whose product is -0.0 would store -0.0 where the
+    // composed path's first fma produces +0.0 (r1 #82 P1 — the
+    // reviewer's Q=K=0, V=-0.0 fixture). The explicit fma keeps the
+    // peel bit-exact AND still needs no zero-init buffer.
     {
         var sc = fused_score(q_base, 0u, d_dim, scale, kv_base);
         if (mask[mask_base] == 0.0) { sc = -3.4028234663852886e38; }
         let p0 = exp(sc - m) / s;
         for (var dd = 0u; dd < d_dim; dd = dd + 1u) {
-            output[q_base + dd] = p0 * v[kv_base + dd];
+            output[q_base + dd] = fma(p0, v[kv_base + dd], 0.0);
         }
     }
     for (var j = 1u; j < s_dim; j = j + 1u) {

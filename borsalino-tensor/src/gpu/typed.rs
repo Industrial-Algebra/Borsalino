@@ -849,17 +849,9 @@ impl<B: GpuBackend> GpuTensor<B> {
         )?;
         // The {0.0, 1.0} restriction runs BEFORE the empty
         // short-circuit (r1 #81 P1: an empty output — e.g. D=0 — with
-        // a mask slice holding 0.5 must still reject).
-        for (i, &m) in mask.iter().enumerate() {
-            if !(m == 0.0 || m == 1.0) {
-                return Err(TensorError::InvalidMask {
-                    op: K::NAME,
-                    port: 3,
-                    index: i,
-                    value_bits: m.to_bits(),
-                });
-            }
-        }
+        // a mask slice holding 0.5 must still reject) — the shared
+        // copy (the harness entry validates through it too).
+        crate::gpu::validate_attention_mask(K::NAME, mask)?;
         Ok((out_shape, b, s))
     }
 
@@ -898,10 +890,12 @@ impl<B: GpuBackend> GpuTensor<B> {
         // output); the softmax's EmptyTrailingAxis rejection cannot
         // fire through this path — the short-circuit above covers
         // every empty case.
-        // Step 1 — the scale, applied once (host expression identical
-        // to the CPU reference's; no GPU seam in a host scalar).
+        // Step 1 — the scale, applied once (the shared host
+        // expression — attention_scale — so the composed operand and
+        // the fused params bits cannot drift; no GPU seam in a host
+        // scalar).
         let d = out_shape.dims()[3] as usize;
-        let scale = 1.0 / (d as f32).sqrt();
+        let scale = crate::gpu::attention_scale(d as u32);
         let scale_t = GpuTensor::from_host(&self.ctx, &[scale], &Shape::new(&[1])?)?;
         let q_scaled = self.mul(&scale_t.as_ref())?;
         // Step 2 — scores = Q_scaled · K^T.

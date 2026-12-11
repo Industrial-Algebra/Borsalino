@@ -986,6 +986,7 @@ impl<B: GpuBackend> TensorGpu<B> {
             &[q.len(), k.len(), v.len(), mask.len()],
             q.len(),
         )?;
+        validate_attention_mask(K::NAME, mask)?;
         if out_shape.element_count() == 0 {
             return Ok(Vec::new());
         }
@@ -1350,15 +1351,43 @@ impl GpuKernel for crate::ops::l3::Attention {
     }
 }
 
-/// The fused attention kernel's params — `[B, H, S, D, scale_bits]`,
-/// the ONE source of truth for the scale (both doors compute it
-/// here: `1/sqrt(D)` as the same host expression, so the bits are
-/// identical to the composed path's broadcast-multiply operand).
+/// The attention scale `1/sqrt(D)` — the ONE source of the host
+/// expression (the fused params, and the composed path's
+/// broadcast-multiply operand, both come from here, so the bits
+/// cannot drift between doors).
+pub(crate) fn attention_scale(d: u32) -> f32 {
+    1.0 / (d as f32).sqrt()
+}
+
+/// The fused attention kernel's params — `[B, H, S, D, scale_bits]`.
 fn attention_params(input_shapes: &[&Shape]) -> Result<Vec<u32>, TensorError> {
     let dims = input_shapes[0].dims();
-    let d = dims[3];
-    let scale = 1.0 / (d as f32).sqrt();
-    Ok(vec![dims[0], dims[1], dims[2], dims[3], scale.to_bits()])
+    Ok(vec![
+        dims[0],
+        dims[1],
+        dims[2],
+        dims[3],
+        attention_scale(dims[3]).to_bits(),
+    ])
+}
+
+/// The attention mask's `{0.0, 1.0}` restriction — the ONE copy of
+/// the value check, shared by the typed door's prologue and the
+/// harness entry (r1 #82 P1: the harness previously trusted mask
+/// values the typed door rejects, and its empty short-circuit
+/// bypassed even that). Runs BEFORE the empty return on both doors.
+pub(crate) fn validate_attention_mask(op: &'static str, mask: &[f32]) -> Result<(), TensorError> {
+    for (index, &m) in mask.iter().enumerate() {
+        if !(m == 0.0 || m == 1.0) {
+            return Err(TensorError::InvalidMask {
+                op,
+                port: 3,
+                index,
+                value_bits: m.to_bits(),
+            });
+        }
+    }
+    Ok(())
 }
 
 impl GpuKernel for crate::ops::l3::Tanh {

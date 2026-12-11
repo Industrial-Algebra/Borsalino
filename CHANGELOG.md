@@ -36,13 +36,33 @@ All notable changes to Borsalino are documented in this file.
 - Cross-door: the same seam set as composed (the softmax `exp`
   only), 1.28e-6 relative worst measured vs the CPU reference on
   the shared fixture (bound 1e-5). Mutations killed (asserted
-  replacements): scale drop, mask select drop, mask inversion,
-  and a pass-3 accumulation-order reversal (caught by the
-  bit-exact pin). An fma->mul+add mutation on the score chain is
-  provably INERT post-optimization — the driver re-fuses
-  `acc + a·b` into the same FMA the explicit form requests (the
-  T2a fusion-freedom doctrine in reverse), documented here so
-  nobody re-runs it expecting a kill.
+  replacements, observed failures): scale drop (via the
+  CPU-reference comparison — the bit-exact pin cannot see it,
+  since the shared scale mutates BOTH doors identically), mask
+  select drop, mask inversion, and a pass-3 accumulation-order
+  reversal (the bit-exact pin catches it). One OBSERVED non-kill,
+  stated with its evidence and its limits (r1 #82 P2): an
+  fma->mul+add mutation on the score chain survives — the
+  fixtures are host-verifiably discriminating (a f64 emulation of
+  the two chains diverges on 18 terms of the [2,2,5,4] fixture
+  and 315 of the [2,3,16,8] one), so equal GPU outputs under the
+  mutated source are evidence that this stack's compile chain
+  (naga or the NVIDIA driver) re-fuses the trailing multiply-add
+  into a single-rounding FMA — the T2a fusion-freedom doctrine
+  in reverse. It is an inference from observed equality, not a
+  disassembly-verified fact, and it is stack-specific: another
+  naga/driver pair may compile the unfused form with separate
+  roundings, where the bit-exact pin WOULD kill it.
+- r1 #82 P1 fixes: the pass-3 j=0 peel is an explicit
+  `fma(p0, v, 0.0)`, not a bare multiply — fma rounds the SUM,
+  and opposite-signed zeros sum to +0.0 under round-to-nearest,
+  so the reviewer's Q=K=0, V=-0.0 fixture would have produced
+  -0.0 where the composed path produces +0.0 (pinned now, with
+  the +0.0 bit asserted). The harness entry validates the mask
+  through the shared validator BEFORE its empty return (a
+  `[1,1,2,0]` shape with mask `[1,0.5]` now rejects; the typed
+  prologue and the harness entry share ONE copy of the {0,1}
+  check).
 
 ### Added — composed scaled dot-product attention (borsalino-tensor T3b)
 
