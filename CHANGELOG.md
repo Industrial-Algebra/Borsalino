@@ -4,6 +4,67 @@ All notable changes to Borsalino are documented in this file.
 
 ## [Unreleased]
 
+### Added — the fused 4-D attention kernel (borsalino-tensor T3c)
+
+- `GpuTensor::attention_fused` + the harness `execute_attention`:
+  ONE kernel, one invocation per `(b,h,i)` row, serial within the
+  row — no `[B,H,S,S]` score or probability intermediate is ever
+  materialized (the Quantizon win: a B=1,H=12,S=512 forward's two
+  ~12.6 MB intermediates become nothing; the K^T transpose becomes
+  swapped indexing). The typed and composed paths share one
+  validation prologue (one copy of the contract gate).
+- **Bit-exact with the composed path on one door**: the kernel
+  replicates the composed arithmetic step-for-step (the
+  `1/sqrt(D)` scale rides the params buffer as bits from the same
+  host expression; the score chain is the T2c fma-per-term form
+  with the per-element pre-scaled `q · scale` as the first fma
+  argument; the mask select replaces masked scores with exactly
+  `f32::MIN` in-kernel; the softmax keeps the composed max/sum/
+  divide order; the output contraction keeps the j-ascending
+  fma-per-term form) — pinned bit-for-bit at three shapes
+  including the reviewer fixtures, plus determinism.
+- Pass 3 accumulates j-outer with read-modify-write on the row's
+  private output slice (only that invocation touches it; the j=0
+  term peels out as the initialization, written as an explicit
+  `fma(p0, v, 0.0)` — the composed first term's exact form — so
+  no zero-init pass): one `exp` per `(i,j)`,
+  the composed path's own exp count. A first d-outer draft paid
+  D× the exps and ran 4× SLOWER than composed; the j-outer form
+  measures 2.1x faster at B=2,H=4,S=128,D=64 and 1.1x at
+  B=1,H=12,S=512,D=64 (the latter's intermediates are L2-resident
+  on this hardware, so the traffic win is modest there — the real
+  crossover analysis is T4's).
+- Cross-door: the same seam set as composed (the softmax `exp`
+  only), 1.28e-6 relative worst measured vs the CPU reference on
+  the shared fixture (bound 1e-5). Mutations killed (asserted
+  replacements, observed failures): scale drop (via the
+  CPU-reference comparison — the bit-exact pin cannot see it,
+  since the shared scale mutates BOTH doors identically), mask
+  select drop, mask inversion, and a pass-3 accumulation-order
+  reversal (the bit-exact pin catches it). One OBSERVED non-kill,
+  stated with its evidence and its limits (r1 #82 P2): an
+  fma->mul+add mutation on the score chain survives — the
+  fixtures are host-verifiably discriminating (a f64 emulation of
+  the two chains diverges on 18 terms of the [2,2,5,4] fixture
+  and 315 of the [2,3,16,8] one), so equal GPU outputs under the
+  mutated source are evidence that this stack's compile chain
+  (naga or the NVIDIA driver) re-fuses the trailing multiply-add
+  into a single-rounding FMA — the T2a fusion-freedom doctrine
+  in reverse. It is an inference from observed equality, not a
+  disassembly-verified fact, and it is stack-specific: another
+  naga/driver pair may compile the unfused form with separate
+  roundings, where the bit-exact pin WOULD kill it.
+- r1 #82 P1 fixes: the pass-3 j=0 peel is an explicit
+  `fma(p0, v, 0.0)`, not a bare multiply — fma rounds the SUM,
+  and opposite-signed zeros sum to +0.0 under round-to-nearest,
+  so the reviewer's Q=K=0, V=-0.0 fixture would have produced
+  -0.0 where the composed path produces +0.0 (pinned now, with
+  the +0.0 bit asserted). The harness entry validates the mask
+  through the shared validator BEFORE its empty return (a
+  `[1,1,2,0]` shape with mask `[1,0.5]` now rejects; the typed
+  prologue and the harness entry share ONE copy of the {0,1}
+  check).
+
 ### Added — composed scaled dot-product attention (borsalino-tensor T3b)
 
 - `Attention` (L3, composed): Q/K/V `[B,H,S,D]` + the fleet-native

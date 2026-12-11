@@ -544,3 +544,120 @@ fn transpose_last2(@builtin(global_invocation_id) gid: vec3<u32>) {
     output[i] = input[l * sd + si * d + di];
 }
 "#;
+
+/// The fused 4-D bidirectional attention kernel (T3c) — one invocation
+/// per `(b, h, i)` row, serial within the row: no `[B,H,S,S]` score or
+/// probability intermediate is EVER materialized (the memory-traffic
+/// win; the K^T read is replaced by swapped indexing
+/// `k[kv_base + j*D + dd]`).
+///
+/// Three passes walk the row (WGSL has no runtime-sized private
+/// arrays — the score is recomputed per pass, and every pass runs the
+/// SAME fma chain, so every recomputation is bit-identical):
+///
+/// 1. `m` — the row max, the composed softmax's exact form (first
+///    element, then strict `>` comparisons) over MASKED scores
+///    (masked entries are REPLACED with `f32::MIN` — the
+///    `attention_mask` select semantics, applied in-kernel).
+/// 2. `s` — the row sum, `j` ascending.
+/// 3. the output row — `out[i,d] = Σ_j p_ij · v[j,d]` with
+///    `p_ij = exp(score_ij - m) / s`, the composed matmul's
+///    fma-per-term form, `j` ASCENDING per output element — written
+///    j-outer with read-modify-write on the row's private output
+///    slice (see the pass-3 comment in the source).
+///
+/// The scale rides the params buffer as bits (`1/sqrt(D)`, computed
+/// with the same host expression both doors use — bit-identical), and
+/// the score's first fma argument is the per-element pre-scaled
+/// `q · scale` (one rounding, exactly the composed `[1]`-broadcast
+/// multiply's stored value).
+///
+/// Params layout (`u32`s): `[B, H, S, D, scale_bits]`.
+/// Bindings: q, k, v, mask, output, params (port order, output last,
+/// params trailing — the house convention).
+pub const FUSED_ATTENTION: &str = r#"
+@group(0) @binding(0) var<storage, read> q: array<f32>;
+@group(0) @binding(1) var<storage, read> k: array<f32>;
+@group(0) @binding(2) var<storage, read> v: array<f32>;
+@group(0) @binding(3) var<storage, read> mask: array<f32>;
+@group(0) @binding(4) var<storage, read_write> output: array<f32>;
+@group(0) @binding(5) var<storage, read> params: array<u32>;
+
+fn fused_score(qi: u32, jj: u32, d_dim: u32, scale: f32, kbase: u32) -> f32 {
+    var acc = 0.0;
+    for (var dd = 0u; dd < d_dim; dd = dd + 1u) {
+        acc = fma(q[qi + dd] * scale, k[kbase + jj * d_dim + dd], acc);
+    }
+    return acc;
+}
+
+@compute @workgroup_size(256)
+fn attention(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let r = gid.x;
+    let b_dim = params[0u];
+    let h_dim = params[1u];
+    let s_dim = params[2u];
+    let d_dim = params[3u];
+    let scale = bitcast<f32>(params[4u]);
+    let rows = b_dim * h_dim * s_dim;
+    if (r >= rows) { return; }
+    let bh = r / s_dim;
+    let b = bh / h_dim;
+    let q_base = r * d_dim;
+    let kv_base = bh * s_dim * d_dim;
+    let mask_base = b * s_dim;
+
+    // Pass 1 — the row max (the composed softmax's form: first
+    // element, then strict `>`; masked entries replaced first).
+    var m = fused_score(q_base, 0u, d_dim, scale, kv_base);
+    if (mask[mask_base] == 0.0) { m = -3.4028234663852886e38; }
+    for (var j = 1u; j < s_dim; j = j + 1u) {
+        var sc = fused_score(q_base, j, d_dim, scale, kv_base);
+        if (mask[mask_base + j] == 0.0) { sc = -3.4028234663852886e38; }
+        if (sc > m) { m = sc; }
+    }
+
+    // Pass 2 — the row sum, j ascending.
+    var s = 0.0;
+    for (var j = 0u; j < s_dim; j = j + 1u) {
+        var sc = fused_score(q_base, j, d_dim, scale, kv_base);
+        if (mask[mask_base + j] == 0.0) { sc = -3.4028234663852886e38; }
+        s = s + exp(sc - m);
+    }
+
+    // Pass 3 — the output row: out[i,d] = Σ_j p_ij · v[j,d], the
+    // composed matmul's fma-per-term form, j ASCENDING per output
+    // element. J-OUTER with read-modify-write on this row's private
+    // output slice (only this invocation touches it): one exp per
+    // (i, j) — the composed path's own exp count (its softmax kernel
+    // also evaluates exp twice, sum pass and write pass). WGSL has no
+    // runtime-sized private arrays to cache the row's probs, so a
+    // d-outer form would pay D× the exps (the first draft's 4×-slower
+    // mistake); the j-outer RMW keeps the row's D-float line hot in L1
+    // instead. The j = 0 term peels out of the loop as the
+    // initialization, written as an EXPLICIT fma against 0.0 — NOT a
+    // bare multiply: `fma(p, v, 0.0)` rounds the SUM `p·v + 0.0`,
+    // and opposite-signed zeros sum to +0.0 under round-to-nearest,
+    // so a `p * v` whose product is -0.0 would store -0.0 where the
+    // composed path's first fma produces +0.0 (r1 #82 P1 — the
+    // reviewer's Q=K=0, V=-0.0 fixture). The explicit fma keeps the
+    // peel bit-exact AND still needs no zero-init buffer.
+    {
+        var sc = fused_score(q_base, 0u, d_dim, scale, kv_base);
+        if (mask[mask_base] == 0.0) { sc = -3.4028234663852886e38; }
+        let p0 = exp(sc - m) / s;
+        for (var dd = 0u; dd < d_dim; dd = dd + 1u) {
+            output[q_base + dd] = fma(p0, v[kv_base + dd], 0.0);
+        }
+    }
+    for (var j = 1u; j < s_dim; j = j + 1u) {
+        var sc = fused_score(q_base, j, d_dim, scale, kv_base);
+        if (mask[mask_base + j] == 0.0) { sc = -3.4028234663852886e38; }
+        let p = exp(sc - m) / s;
+        for (var dd = 0u; dd < d_dim; dd = dd + 1u) {
+            output[q_base + dd] =
+                fma(p, v[kv_base + j * d_dim + dd], output[q_base + dd]);
+        }
+    }
+}
+"#;
