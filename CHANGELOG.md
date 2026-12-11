@@ -4,6 +4,46 @@ All notable changes to Borsalino are documented in this file.
 
 ## [Unreleased]
 
+### Added — the fused 4-D attention kernel (borsalino-tensor T3c)
+
+- `GpuTensor::attention_fused` + the harness `execute_attention`:
+  ONE kernel, one invocation per `(b,h,i)` row, serial within the
+  row — no `[B,H,S,S]` score or probability intermediate is ever
+  materialized (the Quantizon win: a B=1,H=12,S=512 forward's two
+  ~12.6 MB intermediates become nothing; the K^T transpose becomes
+  swapped indexing). The typed and composed paths share one
+  validation prologue (one copy of the contract gate).
+- **Bit-exact with the composed path on one door**: the kernel
+  replicates the composed arithmetic step-for-step (the
+  `1/sqrt(D)` scale rides the params buffer as bits from the same
+  host expression; the score chain is the T2c fma-per-term form
+  with the per-element pre-scaled `q · scale` as the first fma
+  argument; the mask select replaces masked scores with exactly
+  `f32::MIN` in-kernel; the softmax keeps the composed max/sum/
+  divide order; the output contraction keeps the j-ascending
+  fma-per-term form) — pinned bit-for-bit at three shapes
+  including the reviewer fixtures, plus determinism.
+- Pass 3 accumulates j-outer with read-modify-write on the row's
+  private output slice (only that invocation touches it; the j=0
+  term peels out as the initialization — `fma(p, v, 0.0) ==
+  p·v` bit-for-bit, so no zero-init pass): one `exp` per `(i,j)`,
+  the composed path's own exp count. A first d-outer draft paid
+  D× the exps and ran 4× SLOWER than composed; the j-outer form
+  measures 2.1x faster at B=2,H=4,S=128,D=64 and 1.1x at
+  B=1,H=12,S=512,D=64 (the latter's intermediates are L2-resident
+  on this hardware, so the traffic win is modest there — the real
+  crossover analysis is T4's).
+- Cross-door: the same seam set as composed (the softmax `exp`
+  only), 1.28e-6 relative worst measured vs the CPU reference on
+  the shared fixture (bound 1e-5). Mutations killed (asserted
+  replacements): scale drop, mask select drop, mask inversion,
+  and a pass-3 accumulation-order reversal (caught by the
+  bit-exact pin). An fma->mul+add mutation on the score chain is
+  provably INERT post-optimization — the driver re-fuses
+  `acc + a·b` into the same FMA the explicit form requests (the
+  T2a fusion-freedom doctrine in reverse), documented here so
+  nobody re-runs it expecting a kill.
+
 ### Added — composed scaled dot-product attention (borsalino-tensor T3b)
 
 - `Attention` (L3, composed): Q/K/V `[B,H,S,D]` + the fleet-native

@@ -19,7 +19,11 @@ use borsalino_tensor::error::TensorError;
 use borsalino_tensor::exec::Executable;
 use borsalino_tensor::gpu::TensorGpu;
 use borsalino_tensor::layout::Shape;
-use borsalino_tensor::ops::l3::{GeluTanh, LayerNorm, Softmax, Tanh, TransposeLast2};
+use borsalino_tensor::ops::l3::{Attention, GeluTanh, LayerNorm, Softmax, Tanh, TransposeLast2};
+
+mod common;
+use borsalino_tensor::gpu::typed::GpuTensor;
+use common::{f32_layout, view};
 
 fn gpu() -> Option<impl borsalino::GpuBackend> {
     match borsalino::init() {
@@ -790,4 +794,157 @@ fn l3_equivalence_classes_are_declared() {
         EquivalenceClass::Exact,
         "relu stays exact"
     );
+}
+
+// ── T3c: the fused kernel through the harness door ──────────────────
+
+#[test]
+#[serial_test::serial]
+fn fused_attention_matches_the_cpu_reference() {
+    let Some(backend) = gpu() else { return };
+    let ctx = TensorGpu::new(backend).into_shared();
+    // B=2 (batch 1 carries padded tails), H=2, S=5, D=4.
+    let dims = [2u32, 2, 5, 4];
+    let n = (2 * 2 * 5 * 4) as usize;
+    let mut lcg = 0x9E3779B97F4A7C15u64;
+    let mut next = || {
+        lcg = lcg
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (lcg >> 40) as f32 / 16_777_216.0 * 2.0 - 1.0
+    };
+    let q: Vec<f32> = (0..n).map(|_| next()).collect();
+    let k: Vec<f32> = (0..n).map(|_| next()).collect();
+    let v: Vec<f32> = (0..n).map(|_| next()).collect();
+    let mask: Vec<f32> = (0..10)
+        .map(|i| if i < 5 || i < 8 { 1.0 } else { 0.0 })
+        .collect();
+    let shapes = [
+        Shape::new(&dims).expect("fixture"),
+        Shape::new(&dims).expect("fixture"),
+        Shape::new(&dims).expect("fixture"),
+        Shape::new(&[2u32, 5]).expect("fixture"),
+    ];
+    let got = ctx
+        .execute_attention(
+            &q,
+            &k,
+            &v,
+            &mask,
+            &[&shapes[0], &shapes[1], &shapes[2], &shapes[3]],
+        )
+        .expect("fused attention");
+    // The CPU reference (the oracle), via the Executable.
+    let want = {
+        let layouts: Vec<_> = shapes.iter().map(|s| f32_layout(s.dims())).collect();
+        let mut out = vec![0.0f32; n];
+        Attention::execute(
+            (
+                view(&layouts[0], &q),
+                view(&layouts[1], &k),
+                view(&layouts[2], &v),
+                view(&layouts[3], &mask),
+            ),
+            &mut out,
+        )
+        .expect("cpu reference");
+        out
+    };
+    let mut max_rel = 0.0f32;
+    for (g, w) in got.iter().zip(want.iter()) {
+        let rel = ((g - w) / w.abs().max(1e-3)).abs();
+        max_rel = max_rel.max(rel);
+    }
+    eprintln!("harness fused attention vs CPU reference: max relative {max_rel:.3e}");
+    // The same seam set and bound as the composed path.
+    assert!(max_rel < 1e-5, "relative {max_rel}");
+
+    // Determinism: a second dispatch is bit-for-bit.
+    let again = ctx
+        .execute_attention(
+            &q,
+            &k,
+            &v,
+            &mask,
+            &[&shapes[0], &shapes[1], &shapes[2], &shapes[3]],
+        )
+        .expect("fused attention 2");
+    assert_eq!(bits(&got), bits(&again));
+}
+
+#[test]
+#[serial_test::serial]
+fn fused_attention_mask_contracts() {
+    let Some(backend) = gpu() else { return };
+    let ctx = TensorGpu::new(backend).into_shared();
+    let dims = [1u32, 1, 2, 1];
+    let shape = Shape::new(&dims).expect("fixture");
+    let mask_shape = Shape::new(&[1u32, 2]).expect("fixture");
+    let q = vec![1.0f32, 1.0];
+    let v = vec![2.0f32, 6.0];
+    let run = |k: &[f32], mask: &[f32]| -> Vec<f32> {
+        ctx.execute_attention(&q, k, &v, mask, &[&shape, &shape, &shape, &mask_shape])
+            .expect("fused")
+    };
+    // Reviewer cases A / C / B (r1 #81): uniform for fully masked at
+    // any magnitude; the B corner documented.
+    assert_eq!(run(&[0.0, 1e38], &[0.0, 0.0]), vec![4.0, 4.0]);
+    let out = run(&[-1e38, -1e38], &[0.0, 0.0]);
+    assert!(out.iter().all(|x| x.is_finite()));
+    assert_eq!(out, vec![4.0, 4.0]);
+    assert_eq!(run(&[f32::MIN, 0.0], &[1.0, 0.0]), vec![4.0, 4.0]);
+}
+
+#[test]
+#[serial_test::serial]
+fn fused_attention_perf_smoke_vs_composed() {
+    // NOT a gate — a recorded smoke measurement. T4 owns the real
+    // perf gates; this prints the composed-vs-fused wall-clock ratio
+    // on a shape big enough for the S^2 traffic to matter.
+    let Some(backend) = gpu() else { return };
+    let ctx = TensorGpu::new(backend).into_shared();
+    for dims in [[2u32, 4, 128, 64], [1u32, 12, 512, 64]] {
+        let n = dims.iter().map(|&x| x as usize).product::<usize>();
+        let mut lcg = 42u64;
+        let mut next = || {
+            lcg = lcg
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (lcg >> 40) as f32 / 16_777_216.0 * 2.0 - 1.0
+        };
+        let q: Vec<f32> = (0..n).map(|_| next()).collect();
+        let k: Vec<f32> = (0..n).map(|_| next()).collect();
+        let v: Vec<f32> = (0..n).map(|_| next()).collect();
+        let (b, s) = (dims[0] as usize, dims[2] as usize);
+        let mask: Vec<f32> = (0..b * s)
+            .map(|i| if i % s < s - 8 { 1.0 } else { 0.0 })
+            .collect();
+        let shape = Shape::new(&dims).expect("fixture");
+
+        // Composed: five separate dispatches with two [B,H,S,S]
+        // intermediates (through the typed door, as the consumer runs it).
+        let q_t = GpuTensor::from_host(&ctx, &q, &shape).expect("upload");
+        let k_t = GpuTensor::from_host(&ctx, &k, &shape).expect("upload");
+        let v_t = GpuTensor::from_host(&ctx, &v, &shape).expect("upload");
+        // warm both pipelines
+        let _ = q_t.attention(&k_t, &v_t, &mask).expect("warm");
+        let _ = q_t.attention_fused(&k_t, &v_t, &mask).expect("warm");
+        let t0 = std::time::Instant::now();
+        let composed = q_t.attention(&k_t, &v_t, &mask).expect("composed");
+        let t_composed = t0.elapsed();
+        let t1 = std::time::Instant::now();
+        let fused = q_t.attention_fused(&k_t, &v_t, &mask).expect("fused");
+        let t_fused = t1.elapsed();
+        let c = composed.to_host().expect("rb");
+        let f = fused.to_host().expect("rb");
+        assert_eq!(bits(&c), bits(&f), "bit-exact at the perf shape too");
+        eprintln!(
+            "perf smoke B={} H={} S={} D={}: composed {t_composed:?}, fused {t_fused:?}, ratio {:.2}x",
+            dims[0],
+            dims[1],
+            dims[2],
+            dims[3],
+            t_composed.as_secs_f64() / t_fused.as_secs_f64()
+        );
+    } // shape loop
 }

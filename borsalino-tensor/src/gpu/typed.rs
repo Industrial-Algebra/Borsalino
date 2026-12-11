@@ -802,33 +802,18 @@ impl<B: GpuBackend> GpuTensor<B> {
         self.binary::<crate::ops::l3::AttentionMask>(mask)
     }
 
-    /// Scaled dot-product attention with key-padding mask (T3b) — the
-    /// composed form on the typed door. `self` is `Q [B,H,S,D]`;
-    /// `k` and `v` are `[B,H,S,D]`; `mask` is the fleet-native
-    /// `[B,S]` 0/1 form (the tokenizer's, the same one `masked_mean`
-    /// takes) as a HOST slice — it uploads once per call, exactly the
-    /// gather-indices pattern (runtime data, not a stored weight).
-    /// Returns `[B,H,S,D]`.
-    ///
-    /// The composition (see [`crate::ops::l3::Attention`] for the full
-    /// contract): host-computed `scale = 1/sqrt(D)` applied once to `Q`
-    /// as a `[1]`-broadcast multiply; `scores = Q_scaled · K^T` via
-    /// `transpose_last2` + `batched_matmul`; the mask step
-    /// ([`attention_mask`]: the `[B,S]` mask re-viewed `[B,1,1,S]`,
-    /// REPLACING masked scores with exactly `f32::MIN`);
-    /// `softmax` over the trailing axis; `probs · V` via
-    /// `batched_matmul`. Two `[B,H,S,S]` intermediates live on
-    /// the device — the fused T3c kernel removes them.
-    ///
-    /// Every kernel in the chain is a fixed-order form, so the
-    /// composed dispatch is deterministic (repeat-dispatch bit-for-bit
-    /// on one door); cross-door equivalence is the softmax seam only.
-    pub fn attention(
+    /// The shared attention validation prologue — ONE copy of the
+    /// contract gate for the composed and fused methods (drift
+    /// between two copies of a contract is how silent divergences
+    /// start). Rank, mask shape, the shape rule, the `{0.0, 1.0}`
+    /// restriction BEFORE the empty short-circuit (r1 #81 P1), and
+    /// the empty return itself.
+    fn attention_validate(
         &self,
         k: &GpuTensor<B>,
         v: &GpuTensor<B>,
         mask: &[f32],
-    ) -> Result<GpuTensor<B>, TensorError> {
+    ) -> Result<(Shape, usize, usize), TensorError> {
         type K = crate::ops::l3::Attention;
         require_f32_ports::<K>()?;
         let q_shape = self.layout.shape();
@@ -845,7 +830,7 @@ impl<B: GpuBackend> GpuTensor<B> {
                 got: q_shape.rank(),
             });
         }
-        let (b, s, d) = (q_dims[0] as usize, q_dims[2] as usize, q_dims[3] as usize);
+        let (b, s) = (q_dims[0] as usize, q_dims[2] as usize);
         let mask_shape = Shape::new(&[b as u32, s as u32])?;
         if mask.len() != b * s {
             return Err(TensorError::ByteLenMismatch {
@@ -875,6 +860,37 @@ impl<B: GpuBackend> GpuTensor<B> {
                 });
             }
         }
+        Ok((out_shape, b, s))
+    }
+
+    /// Scaled dot-product attention with key-padding mask (T3b) — the
+    /// composed form on the typed door. `self` is `Q [B,H,S,D]`;
+    /// `k` and `v` are `[B,H,S,D]`; `mask` is the fleet-native
+    /// `[B,S]` 0/1 form (the tokenizer's, the same one `masked_mean`
+    /// takes) as a HOST slice — it uploads once per call, exactly the
+    /// gather-indices pattern (runtime data, not a stored weight).
+    /// Returns `[B,H,S,D]`.
+    ///
+    /// The composition (see [`crate::ops::l3::Attention`] for the full
+    /// contract): host-computed `scale = 1/sqrt(D)` applied once to `Q`
+    /// as a `[1]`-broadcast multiply; `scores = Q_scaled · K^T` via
+    /// `transpose_last2` + `batched_matmul`; the mask step
+    /// ([`attention_mask`]: the `[B,S]` mask re-viewed `[B,1,1,S]`,
+    /// REPLACING masked scores with exactly `f32::MIN`);
+    /// `softmax` over the trailing axis; `probs · V` via
+    /// `batched_matmul`. Two `[B,H,S,S]` intermediates live on
+    /// the device — the fused T3c kernel removes them.
+    ///
+    /// Every kernel in the chain is a fixed-order form, so the
+    /// composed dispatch is deterministic (repeat-dispatch bit-for-bit
+    /// on one door); cross-door equivalence is the softmax seam only.
+    pub fn attention(
+        &self,
+        k: &GpuTensor<B>,
+        v: &GpuTensor<B>,
+        mask: &[f32],
+    ) -> Result<GpuTensor<B>, TensorError> {
+        let (out_shape, b, s) = self.attention_validate(k, v, mask)?;
         if out_shape.element_count() == 0 {
             return GpuTensor::empty(&self.ctx, out_shape);
         }
@@ -884,6 +900,7 @@ impl<B: GpuBackend> GpuTensor<B> {
         // every empty case.
         // Step 1 — the scale, applied once (host expression identical
         // to the CPU reference's; no GPU seam in a host scalar).
+        let d = out_shape.dims()[3] as usize;
         let scale = 1.0 / (d as f32).sqrt();
         let scale_t = GpuTensor::from_host(&self.ctx, &[scale], &Shape::new(&[1])?)?;
         let q_scaled = self.mul(&scale_t.as_ref())?;
@@ -902,6 +919,68 @@ impl<B: GpuBackend> GpuTensor<B> {
         let probs = scores.softmax()?;
         // Step 5 — out = probs · V.
         probs.batched_matmul(&v.as_ref())
+    }
+
+    /// The FUSED scaled dot-product attention (T3c) — same contract,
+    /// same mask, same validation as [`Self::attention`]: one kernel,
+    /// one invocation per `(b,h,i)` row, serial within the row, and
+    /// NO `[B,H,S,S]` score or probability intermediate ever
+    /// materialized — the memory-traffic win over the composed path
+    /// (the `K^T` transpose is replaced by swapped indexing inside
+    /// the kernel).
+    ///
+    /// The kernel mirrors the composed path's arithmetic step-for-
+    /// step — the pre-scaled `Q` multiply (the scale from the same
+    /// host expression, riding the params buffer as bits), the
+    /// fma-per-term score chain, the mask select, the softmax's
+    /// max/sum/divide order, the fma-per-term output contraction —
+    /// so the fused and composed results are **bit-exact against
+    /// each other** on one door, and share the same single cross-door
+    /// seam (the softmax `exp`). Determinism: fixed order, serial
+    /// within each row (the T2b reduction discipline — parallelism
+    /// across rows only).
+    ///
+    /// Choose it over the composed form when the score matrix's
+    /// memory traffic dominates (large `B·H·S²`; T4's perf gates
+    /// measure the crossover).
+    pub fn attention_fused(
+        &self,
+        k: &GpuTensor<B>,
+        v: &GpuTensor<B>,
+        mask: &[f32],
+    ) -> Result<GpuTensor<B>, TensorError> {
+        type K = crate::ops::l3::Attention;
+        let (out_shape, b, s) = self.attention_validate(k, v, mask)?;
+        if out_shape.element_count() == 0 {
+            return GpuTensor::empty(&self.ctx, out_shape);
+        }
+        let rows = b
+            .checked_mul(out_shape.dims()[1] as usize)
+            .and_then(|x| x.checked_mul(s))
+            .ok_or_else(|| TensorError::GpuDispatch {
+                op: K::NAME,
+                message: "row count overflows usize".to_string(),
+            })?;
+        let out_len = self.len();
+        // The mask uploads once per call as [B,S] (the kernel reads
+        // it directly — no re-view, no broadcast buffer).
+        let mask_shape = Shape::new(&[b as u32, s as u32])?;
+        let mask_t = GpuTensor::from_host(&self.ctx, mask, &mask_shape)?;
+        let q_ref = self.as_ref();
+        let k_ref = k.as_ref();
+        let v_ref = v.as_ref();
+        let m_ref = mask_t.as_ref();
+        let views = Self::operand_views(&[&q_ref, &k_ref, &v_ref, &m_ref], K::NAME)?;
+        let q_shape = self.layout.shape();
+        let params = crate::gpu::attention_params(&[q_shape])?;
+        let out_buf = self.ctx.dispatch_typed::<K>(
+            &views,
+            out_len,
+            &params,
+            workgroup_count(rows),
+            (256, 1, 1),
+        )?;
+        GpuTensor::wrap_output(&self.ctx, out_buf, out_shape)
     }
 
     // ── GEMM ───────────────────────────────────────────────────────
