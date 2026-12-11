@@ -25,8 +25,9 @@ All notable changes to Borsalino are documented in this file.
   including the reviewer fixtures, plus determinism.
 - Pass 3 accumulates j-outer with read-modify-write on the row's
   private output slice (only that invocation touches it; the j=0
-  term peels out as the initialization — `fma(p, v, 0.0) ==
-  p·v` bit-for-bit, so no zero-init pass): one `exp` per `(i,j)`,
+  term peels out as the initialization, written as an explicit
+  `fma(p0, v, 0.0)` — the composed first term's exact form — so
+  no zero-init pass): one `exp` per `(i,j)`,
   the composed path's own exp count. A first d-outer draft paid
   D× the exps and ran 4× SLOWER than composed; the j-outer form
   measures 2.1x faster at B=2,H=4,S=128,D=64 and 1.1x at
