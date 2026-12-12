@@ -1575,3 +1575,50 @@ fn typed_attention_fused_error_and_empty_contracts() {
         other => panic!("expected InvalidMask, got {other:?}"),
     }
 }
+
+#[test]
+#[serial_test::serial]
+fn typed_reshape_is_a_zero_dispatch_view() {
+    // T4a: the metadata-only view. Bits survive verbatim, the shape
+    // changes, and [S, H] <-> [B, heads, S, D] round-trips — the
+    // embedding path's GEMM-to-attention transitions. Move semantics:
+    // a fresh upload per case (the reshape consumes its source).
+    let Some(backend) = gpu() else { return };
+    let ctx = TensorGpu::new(backend).into_shared();
+
+    let shape = Shape::new(&[2u32, 3]).expect("fixture");
+    let values = [1.0, -0.0, f32::MIN, 3.5, -7.25, 0.0];
+    let t = GpuTensor::from_host(&ctx, &values, &shape).expect("upload");
+    let r = t.reshape(&[3, 2]).expect("reshape");
+    assert_eq!(r.shape().dims(), &[3, 2]);
+    assert_eq!(bits(&r.to_host().expect("rb")), bits(&values));
+
+    // Round-trip back to [2,3] through the reshaped tensor.
+    let back = r.reshape(&[2, 3]).expect("back");
+    assert_eq!(back.shape().dims(), &[2, 3]);
+    assert_eq!(bits(&back.to_host().expect("rb")), bits(&values));
+
+    // The scalar target (rank 0) from [1,1].
+    let scalar_src = Shape::new(&[1u32, 1]).expect("fixture");
+    let s = GpuTensor::from_host(&ctx, &[f32::MIN], &scalar_src).expect("upload");
+    let scalar = s.reshape(&[]).expect("scalar target");
+    assert_eq!(scalar.shape().dims(), &[] as &[u32]);
+    assert_eq!(bits(&scalar.to_host().expect("rb")), bits(&[f32::MIN]));
+
+    // The count gate: 6 elements cannot become [4] (the source is
+    // consumed and dropped — the mismatch is a caller bug).
+    let t = GpuTensor::from_host(&ctx, &values, &shape).expect("upload");
+    match t.reshape(&[4]) {
+        Err(TensorError::ReshapeCountMismatch { op, expected, got }) => {
+            assert_eq!((op, expected, got.as_slice()), ("reshape", 6, &[4][..]));
+        }
+        other => panic!("expected ReshapeCountMismatch, got {other:?}"),
+    }
+
+    // Empty -> empty.
+    let empty_shape = Shape::new(&[0u32, 4]).expect("fixture");
+    let e = GpuTensor::from_host(&ctx, &[], &empty_shape).expect("upload");
+    let e2 = e.reshape(&[0]).expect("empty view");
+    assert_eq!(e2.shape().dims(), &[0]);
+    assert!(e2.to_host().expect("rb").is_empty());
+}

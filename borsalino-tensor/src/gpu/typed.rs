@@ -193,6 +193,47 @@ impl<B: GpuBackend> GpuTensor<B> {
         })
     }
 
+    /// Re-view the tensor: the same buffer, a caller-declared shape
+    /// (T4a's view op — the contract's [`Reshape`]).
+    ///
+    /// Zero dispatches, zero data movement: the tensor's shape is
+    /// metadata beside the buffer, so this builds the new row-major
+    /// layout and rebinds it to the same storage. The element count
+    /// is preserved exactly — a view, not a resize. The composed
+    /// embedding path's `[S, H] <-> [B, heads, S, D]` transitions run
+    /// through here.
+    ///
+    /// Consumes the source: the tensor's buffer is an owning GPU
+    /// resource with a destructor, and a view with shared ownership
+    /// would need an `Arc` through every op. The composed path
+    /// reshapes freshly produced tensors, so move semantics are the
+    /// natural form.
+    ///
+    /// # Errors
+    ///
+    /// [`TensorError::ReshapeCountMismatch`] when the declared dims'
+    /// product is not this tensor's element count (the source is
+    /// dropped — the mismatch is a caller bug, not a recoverable
+    /// state).
+    pub fn reshape(self, dims: &[u32]) -> Result<GpuTensor<B>, TensorError> {
+        let declared = Shape::new(dims)?;
+        let expected = self.layout.shape().element_count();
+        if declared.element_count() != expected {
+            return Err(TensorError::ReshapeCountMismatch {
+                op: "reshape",
+                expected,
+                got: declared.dims().to_vec(),
+            });
+        }
+        let GpuTensor { ctx, buffer, .. } = self;
+        let layout = TensorLayout::row_major(Dtype::F32, declared)?;
+        Ok(GpuTensor {
+            ctx,
+            buffer,
+            layout,
+        })
+    }
+
     /// A tensor of contract zeros — the empty-contraction and
     /// zero-term results (see module docs).
     pub(crate) fn zeros(

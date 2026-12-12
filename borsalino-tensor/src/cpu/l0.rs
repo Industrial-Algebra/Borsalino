@@ -16,7 +16,7 @@
 use crate::error::TensorError;
 use crate::exec::{Executable, View, check_output, check_span, require_finite, validate};
 use crate::layout::Shape;
-use crate::ops::l0::{Add, BroadcastDiv, Copy, Gather, Mul};
+use crate::ops::l0::{Add, BroadcastDiv, Copy, Gather, Mul, Reshape};
 
 impl Executable for Copy {
     type Operands<'a> = View<'a, f32>;
@@ -70,6 +70,39 @@ impl Executable for BroadcastDiv {
         // IEEE-754 one (`inf`/`NaN`), and callers who need masking use
         // `masked_mean` instead. The output is deliberately not policed.
         binary::<Self>(lhs, rhs, output, |left, right| left / right)
+    }
+}
+
+impl Executable for Reshape {
+    type Operands<'a> = (View<'a, f32>, View<'a, u32>);
+    type Output = f32;
+
+    fn execute(
+        (values, dims): (View<'_, f32>, View<'_, u32>),
+        output: &mut [f32],
+    ) -> Result<(), TensorError> {
+        // The custom gate order (the module docs' sequence, with the
+        // count check in the data-owning position): ports (including the
+        // rank-1 dims requirement) -> spans -> the declared shape's
+        // count -> output length -> finiteness -> identity copy.
+        validate::<Self>(&[values.layout, dims.layout])?;
+        check_span::<Self>(0, values.layout, values.data.len())?;
+        check_span::<Self>(1, dims.layout, dims.data.len())?;
+        let declared = Shape::new(dims.data)?;
+        let expected = values.layout.shape().element_count();
+        if expected != declared.element_count() {
+            return Err(TensorError::ReshapeCountMismatch {
+                op: <Self as crate::op::TensorOp>::NAME,
+                expected,
+                got: declared.dims().to_vec(),
+            });
+        }
+        check_output::<Self>(&declared, output.len())?;
+        require_finite::<Self>(0, values.data)?;
+        for (slot, &value) in output.iter_mut().zip(values.data) {
+            *slot = value;
+        }
+        Ok(())
     }
 }
 

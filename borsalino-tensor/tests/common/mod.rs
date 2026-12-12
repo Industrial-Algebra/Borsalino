@@ -36,6 +36,11 @@ pub fn view<'a>(layout: &'a TensorLayout, data: &'a [f32]) -> View<'a, f32> {
     View::new(layout, data)
 }
 
+/// A u32 operand view (an index or dims operand).
+pub fn u32_view<'a>(layout: &'a TensorLayout, data: &'a [u32]) -> View<'a, u32> {
+    View::new(layout, data)
+}
+
 /// The raw bit patterns of an f32 slice — the determinism comparison unit.
 pub fn bits(values: &[f32]) -> Vec<u32> {
     values.iter().map(|value| value.to_bits()).collect()

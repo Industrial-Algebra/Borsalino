@@ -49,7 +49,12 @@ already identified in the fleet (Quantizon):
 
 **Level 0 — elementwise/buffer:**
 copy, cast (f32 ↔ f16/bf16), add, mul, `broadcast_div`, **gather**
-(embedding-table row lookup — the `Tensor::new` + vocab-table access pattern).
+(embedding-table row lookup — the `Tensor::new` + vocab-table access pattern),
+**reshape** (T4a: the view op — same elements, caller-declared shape, count
+preserved exactly; no kernel, no data movement. The one op whose output shape
+is runtime data — the dims port's values — so its count gate runs with the
+data, not at the shape level. The composed embedding path needs it for the
+`[S, H] <-> [B, heads, S, D]` view transitions between GEMMs and attention).
 
 **Level 1 — reductions:**
 sum, **attention-masked mean** (pooling over the token axis), L2 norm

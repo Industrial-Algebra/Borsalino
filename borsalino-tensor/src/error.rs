@@ -334,6 +334,18 @@ pub enum TensorError {
         rows: u32,
     },
 
+    /// A reshape's declared shape disagrees with the operand's element
+    /// count — a view preserves the count exactly; it is not a resize.
+    #[error("op `{op}` cannot reshape {expected} elements into {got:?}")]
+    ReshapeCountMismatch {
+        /// The op's contract name.
+        op: &'static str,
+        /// The element count the operand carries.
+        expected: u64,
+        /// The declared shape (whose product is the mismatching count).
+        got: Vec<u32>,
+    },
+
     /// A reduction with no identity element was given an empty operand.
     ///
     /// `sum` over an empty tensor is `0` and `rowwise_l2_norm` of an empty

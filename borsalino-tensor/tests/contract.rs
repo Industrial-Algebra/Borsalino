@@ -765,6 +765,7 @@ fn error_taxonomy_is_exhaustive() {
             TensorError::IndexOutOfRange { .. } => "index_out_of_range",
             TensorError::EmptyReduction { .. } => "empty_reduction",
             TensorError::InvalidMask { .. } => "invalid_mask",
+            TensorError::ReshapeCountMismatch { .. } => "reshape_count_mismatch",
         }
     }
 
@@ -868,6 +869,12 @@ fn error_taxonomy_is_exhaustive() {
             rows: 4,
         },
         TensorError::EmptyReduction { op: "max" },
+        // T4a: a view preserves the element count exactly.
+        TensorError::ReshapeCountMismatch {
+            op: "reshape",
+            expected: 6,
+            got: vec![4],
+        },
         // T3b: the mask contract rejects partial weights.
         TensorError::InvalidMask {
             op: "attention",
@@ -902,6 +909,7 @@ fn error_taxonomy_is_exhaustive() {
             "non_finite_input",
             "index_out_of_range",
             "empty_reduction",
+            "reshape_count_mismatch",
             "invalid_mask",
         ]
     );
