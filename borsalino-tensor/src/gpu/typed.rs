@@ -802,6 +802,59 @@ impl<B: GpuBackend> GpuTensor<B> {
         self.binary::<crate::ops::l3::AttentionMask>(mask)
     }
 
+    /// The shared attention validation prologue — ONE copy of the
+    /// contract gate for the composed and fused methods (drift
+    /// between two copies of a contract is how silent divergences
+    /// start). Rank, mask shape, the shape rule, the `{0.0, 1.0}`
+    /// restriction BEFORE the empty short-circuit (r1 #81 P1), and
+    /// the empty return itself.
+    fn attention_validate(
+        &self,
+        k: &GpuTensor<B>,
+        v: &GpuTensor<B>,
+        mask: &[f32],
+    ) -> Result<(Shape, usize, usize), TensorError> {
+        type K = crate::ops::l3::Attention;
+        require_f32_ports::<K>()?;
+        let q_shape = self.layout.shape();
+        let k_shape = k.layout.shape();
+        let v_shape = v.layout.shape();
+        // The mask arrives as a host slice; its layout is implied
+        // [B,S] and validated against Q's batch and sequence axes.
+        let q_dims = q_shape.dims();
+        if q_dims.len() != 4 {
+            return Err(TensorError::RankMismatch {
+                op: K::NAME,
+                port: 0,
+                expected: "rank 4",
+                got: q_shape.rank(),
+            });
+        }
+        let (b, s) = (q_dims[0] as usize, q_dims[2] as usize);
+        let mask_shape = Shape::new(&[b as u32, s as u32])?;
+        if mask.len() != b * s {
+            return Err(TensorError::ByteLenMismatch {
+                name: K::NAME.to_string(),
+                shape: vec![b as u32, s as u32],
+                dtype: Dtype::F32,
+                expected: u64::from(u32::try_from(b * s).unwrap_or(u32::MAX))
+                    * u64::from(std::mem::size_of::<f32>() as u32),
+                got: u64::try_from(std::mem::size_of_val(mask)).unwrap_or(u64::MAX),
+            });
+        }
+        let out_shape = gate::<K>(
+            &[q_shape, k_shape, v_shape, &mask_shape],
+            &[self.len(), k.len(), v.len(), mask.len()],
+            self.len(),
+        )?;
+        // The {0.0, 1.0} restriction runs BEFORE the empty
+        // short-circuit (r1 #81 P1: an empty output — e.g. D=0 — with
+        // a mask slice holding 0.5 must still reject) — the shared
+        // copy (the harness entry validates through it too).
+        crate::gpu::validate_attention_mask(K::NAME, mask)?;
+        Ok((out_shape, b, s))
+    }
+
     /// Scaled dot-product attention with key-padding mask (T3b) — the
     /// composed form on the typed door. `self` is `Q [B,H,S,D]`;
     /// `k` and `v` are `[B,H,S,D]`; `mask` is the fleet-native
@@ -829,52 +882,7 @@ impl<B: GpuBackend> GpuTensor<B> {
         v: &GpuTensor<B>,
         mask: &[f32],
     ) -> Result<GpuTensor<B>, TensorError> {
-        type K = crate::ops::l3::Attention;
-        require_f32_ports::<K>()?;
-        let q_shape = self.layout.shape();
-        let k_shape = k.layout.shape();
-        let v_shape = v.layout.shape();
-        // The mask arrives as a host slice; its layout is implied
-        // [B,S] and validated against Q's batch and sequence axes.
-        let q_dims = q_shape.dims();
-        if q_dims.len() != 4 {
-            return Err(TensorError::RankMismatch {
-                op: K::NAME,
-                port: 0,
-                expected: "rank 4",
-                got: q_shape.rank(),
-            });
-        }
-        let (b, s, d) = (q_dims[0] as usize, q_dims[2] as usize, q_dims[3] as usize);
-        let mask_shape = Shape::new(&[b as u32, s as u32])?;
-        if mask.len() != b * s {
-            return Err(TensorError::ByteLenMismatch {
-                name: K::NAME.to_string(),
-                shape: vec![b as u32, s as u32],
-                dtype: Dtype::F32,
-                expected: u64::from(u32::try_from(b * s).unwrap_or(u32::MAX))
-                    * u64::from(std::mem::size_of::<f32>() as u32),
-                got: u64::try_from(std::mem::size_of_val(mask)).unwrap_or(u64::MAX),
-            });
-        }
-        let out_shape = gate::<K>(
-            &[q_shape, k_shape, v_shape, &mask_shape],
-            &[self.len(), k.len(), v.len(), mask.len()],
-            self.len(),
-        )?;
-        // The {0.0, 1.0} restriction runs BEFORE the empty
-        // short-circuit (r1 #81 P1: an empty output — e.g. D=0 — with
-        // a mask slice holding 0.5 must still reject).
-        for (i, &m) in mask.iter().enumerate() {
-            if !(m == 0.0 || m == 1.0) {
-                return Err(TensorError::InvalidMask {
-                    op: K::NAME,
-                    port: 3,
-                    index: i,
-                    value_bits: m.to_bits(),
-                });
-            }
-        }
+        let (out_shape, b, s) = self.attention_validate(k, v, mask)?;
         if out_shape.element_count() == 0 {
             return GpuTensor::empty(&self.ctx, out_shape);
         }
@@ -882,9 +890,12 @@ impl<B: GpuBackend> GpuTensor<B> {
         // output); the softmax's EmptyTrailingAxis rejection cannot
         // fire through this path — the short-circuit above covers
         // every empty case.
-        // Step 1 — the scale, applied once (host expression identical
-        // to the CPU reference's; no GPU seam in a host scalar).
-        let scale = 1.0 / (d as f32).sqrt();
+        // Step 1 — the scale, applied once (the shared host
+        // expression — attention_scale — so the composed operand and
+        // the fused params bits cannot drift; no GPU seam in a host
+        // scalar).
+        let d = out_shape.dims()[3] as usize;
+        let scale = crate::gpu::attention_scale(d as u32);
         let scale_t = GpuTensor::from_host(&self.ctx, &[scale], &Shape::new(&[1])?)?;
         let q_scaled = self.mul(&scale_t.as_ref())?;
         // Step 2 — scores = Q_scaled · K^T.
@@ -902,6 +913,68 @@ impl<B: GpuBackend> GpuTensor<B> {
         let probs = scores.softmax()?;
         // Step 5 — out = probs · V.
         probs.batched_matmul(&v.as_ref())
+    }
+
+    /// The FUSED scaled dot-product attention (T3c) — same contract,
+    /// same mask, same validation as [`Self::attention`]: one kernel,
+    /// one invocation per `(b,h,i)` row, serial within the row, and
+    /// NO `[B,H,S,S]` score or probability intermediate ever
+    /// materialized — the memory-traffic win over the composed path
+    /// (the `K^T` transpose is replaced by swapped indexing inside
+    /// the kernel).
+    ///
+    /// The kernel mirrors the composed path's arithmetic step-for-
+    /// step — the pre-scaled `Q` multiply (the scale from the same
+    /// host expression, riding the params buffer as bits), the
+    /// fma-per-term score chain, the mask select, the softmax's
+    /// max/sum/divide order, the fma-per-term output contraction —
+    /// so the fused and composed results are **bit-exact against
+    /// each other** on one door, and share the same single cross-door
+    /// seam (the softmax `exp`). Determinism: fixed order, serial
+    /// within each row (the T2b reduction discipline — parallelism
+    /// across rows only).
+    ///
+    /// Choose it over the composed form when the score matrix's
+    /// memory traffic dominates (large `B·H·S²`; T4's perf gates
+    /// measure the crossover).
+    pub fn attention_fused(
+        &self,
+        k: &GpuTensor<B>,
+        v: &GpuTensor<B>,
+        mask: &[f32],
+    ) -> Result<GpuTensor<B>, TensorError> {
+        type K = crate::ops::l3::Attention;
+        let (out_shape, b, s) = self.attention_validate(k, v, mask)?;
+        if out_shape.element_count() == 0 {
+            return GpuTensor::empty(&self.ctx, out_shape);
+        }
+        let rows = b
+            .checked_mul(out_shape.dims()[1] as usize)
+            .and_then(|x| x.checked_mul(s))
+            .ok_or_else(|| TensorError::GpuDispatch {
+                op: K::NAME,
+                message: "row count overflows usize".to_string(),
+            })?;
+        let out_len = self.len();
+        // The mask uploads once per call as [B,S] (the kernel reads
+        // it directly — no re-view, no broadcast buffer).
+        let mask_shape = Shape::new(&[b as u32, s as u32])?;
+        let mask_t = GpuTensor::from_host(&self.ctx, mask, &mask_shape)?;
+        let q_ref = self.as_ref();
+        let k_ref = k.as_ref();
+        let v_ref = v.as_ref();
+        let m_ref = mask_t.as_ref();
+        let views = Self::operand_views(&[&q_ref, &k_ref, &v_ref, &m_ref], K::NAME)?;
+        let q_shape = self.layout.shape();
+        let params = crate::gpu::attention_params(&[q_shape])?;
+        let out_buf = self.ctx.dispatch_typed::<K>(
+            &views,
+            out_len,
+            &params,
+            workgroup_count(rows),
+            (256, 1, 1),
+        )?;
+        GpuTensor::wrap_output(&self.ctx, out_buf, out_shape)
     }
 
     // ── GEMM ───────────────────────────────────────────────────────

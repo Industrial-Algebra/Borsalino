@@ -1308,3 +1308,270 @@ fn typed_attention_validates_the_mask_before_the_empty_return() {
         other => panic!("expected InvalidMask, got {other:?}"),
     }
 }
+
+// ── T3c: the fused kernel vs the composed path ──────────────────────
+
+/// A fixed pseudo-random fixture (the full-domain LCG — top-24-bits
+/// normalization, the r1 #80 lesson).
+fn t3c_fixture(dims: &[u32], seed: u64) -> (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>) {
+    let mut lcg = seed;
+    let mut next = move || {
+        lcg = lcg
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (lcg >> 40) as f32 / 16_777_216.0 * 2.0 - 1.0
+    };
+    let n = dims.iter().map(|&x| x as usize).product::<usize>();
+    let q: Vec<f32> = (0..n).map(|_| next()).collect();
+    let k: Vec<f32> = (0..n).map(|_| next()).collect();
+    let v: Vec<f32> = (0..n).map(|_| next()).collect();
+    let (b, s) = (dims[0] as usize, dims[2] as usize);
+    // Batch 0 unmasked; later batches carry padded tails.
+    let mask: Vec<f32> = (0..b * s)
+        .map(|i| {
+            let batch = i / s;
+            let col = i % s;
+            if batch == 0 || col + 2 < s { 1.0 } else { 0.0 }
+        })
+        .collect();
+    (q, k, v, mask)
+}
+
+#[test]
+#[serial_test::serial]
+fn typed_attention_fused_is_bit_exact_with_composed() {
+    let Some(backend) = gpu() else { return };
+    let ctx = TensorGpu::new(backend).into_shared();
+    for (dims, seed) in [
+        ([2u32, 2, 5, 4], 0x5DEECE66Du64),
+        ([2u32, 3, 16, 8], 0x1234_5678_9ABC_DEF0u64),
+        ([1u32, 1, 2, 1], 7u64),
+    ] {
+        let (q, k, v, mask) = t3c_fixture(&dims, seed);
+        let shape = Shape::new(&dims).expect("fixture");
+        let q_t = GpuTensor::from_host(&ctx, &q, &shape).expect("upload");
+        let k_t = GpuTensor::from_host(&ctx, &k, &shape).expect("upload");
+        let v_t = GpuTensor::from_host(&ctx, &v, &shape).expect("upload");
+        let composed = q_t
+            .attention(&k_t, &v_t, &mask)
+            .expect("composed")
+            .to_host()
+            .expect("rb");
+        let fused = q_t
+            .attention_fused(&k_t, &v_t, &mask)
+            .expect("fused")
+            .to_host()
+            .expect("rb");
+        assert_eq!(
+            bits(&composed),
+            bits(&fused),
+            "fused must be bit-exact with composed, dims {dims:?}"
+        );
+        // Determinism: a second fused dispatch is bit-for-bit.
+        let again = q_t
+            .attention_fused(&k_t, &v_t, &mask)
+            .expect("fused 2")
+            .to_host()
+            .expect("rb");
+        assert_eq!(bits(&fused), bits(&again));
+    }
+
+    // r1 #82 P1 — the signed-zero fixture: the first output term is
+    // `fma(p0, v, 0.0)`, which rounds the SUM; with p0 = 1.0 and
+    // v = -0.0 the sum is +0.0 — a bare `p0 * v` multiply would store
+    // -0.0 and break bit-exactness. Q=K=0 makes every score 0, the
+    // row max 0, every exp 1, and p0 = 1/1 exactly.
+    {
+        let dims = [1u32, 1, 1, 1];
+        let shape = Shape::new(&dims).expect("fixture");
+        let q_t = GpuTensor::from_host(&ctx, &[0.0], &shape).expect("upload");
+        let k_t = GpuTensor::from_host(&ctx, &[0.0], &shape).expect("upload");
+        let v_t = GpuTensor::from_host(&ctx, &[-0.0], &shape).expect("upload");
+        let composed = q_t
+            .attention(&k_t, &v_t, &[1.0])
+            .expect("composed")
+            .to_host()
+            .expect("rb");
+        let fused = q_t
+            .attention_fused(&k_t, &v_t, &[1.0])
+            .expect("fused")
+            .to_host()
+            .expect("rb");
+        assert_eq!(bits(&composed), bits(&fused));
+        // The composed path's answer is +0.0 (bit pattern 0) — the
+        // first fma rounds -0.0 + 0.0 up to +0.0.
+        assert_eq!(composed[0].to_bits(), 0, "first term must be +0.0");
+        // And a mixed ±0 / nonzero V row through both doors.
+        let dims = [1u32, 1, 3, 1];
+        let shape = Shape::new(&dims).expect("fixture");
+        let q_t = GpuTensor::from_host(&ctx, &[0.0; 3], &shape).expect("upload");
+        let k_t = GpuTensor::from_host(&ctx, &[0.0; 3], &shape).expect("upload");
+        let v_t = GpuTensor::from_host(&ctx, &[-0.0, 3.0, -5.0], &shape).expect("upload");
+        let composed = q_t
+            .attention(&k_t, &v_t, &[1.0, 1.0, 1.0])
+            .expect("composed")
+            .to_host()
+            .expect("rb");
+        let fused = q_t
+            .attention_fused(&k_t, &v_t, &[1.0, 1.0, 1.0])
+            .expect("fused")
+            .to_host()
+            .expect("rb");
+        assert_eq!(bits(&composed), bits(&fused));
+        // Uniform probs (all scores 0): out = (v0+v1+v2)/3 — the
+        // -0.0 + 3.0 chain must match door-for-door.
+    }
+}
+
+#[test]
+#[serial_test::serial]
+fn typed_attention_fused_matches_the_cpu_reference() {
+    let Some(backend) = gpu() else { return };
+    let ctx = TensorGpu::new(backend).into_shared();
+    let dims = [2u32, 2, 5, 4];
+    let (q, k, v, mask) = t3c_fixture(&dims, 0x5DEECE66Du64);
+    let shape = Shape::new(&dims).expect("fixture");
+    let q_t = GpuTensor::from_host(&ctx, &q, &shape).expect("upload");
+    let k_t = GpuTensor::from_host(&ctx, &k, &shape).expect("upload");
+    let v_t = GpuTensor::from_host(&ctx, &v, &shape).expect("upload");
+    let got = q_t
+        .attention_fused(&k_t, &v_t, &mask)
+        .expect("fused")
+        .to_host()
+        .expect("rb");
+    let want = cpu_attention(&q, &k, &v, &mask, &dims);
+    let rel = max_rel(&got, &want);
+    eprintln!("fused attention vs CPU reference: max relative {rel:.3e}");
+    // The same seam set as the composed path (the softmax exp only),
+    // the same bound.
+    assert!(rel < 1e-5, "cross-door relative {rel}");
+}
+
+#[test]
+#[serial_test::serial]
+fn typed_attention_fused_mask_contracts() {
+    let Some(backend) = gpu() else { return };
+    let ctx = TensorGpu::new(backend).into_shared();
+    let dims = [1u32, 1, 2, 1];
+    let shape = Shape::new(&dims).expect("fixture");
+    let q = vec![1.0f32, 1.0];
+    let v = vec![2.0f32, 6.0];
+    let run = |k: &[f32], mask: &[f32]| -> Vec<f32> {
+        let q_t = GpuTensor::from_host(&ctx, &q, &shape).expect("upload");
+        let k_t = GpuTensor::from_host(&ctx, k, &shape).expect("upload");
+        let v_t = GpuTensor::from_host(&ctx, &v, &shape).expect("upload");
+        q_t.attention_fused(&k_t, &v_t, mask)
+            .expect("fused")
+            .to_host()
+            .expect("rb")
+    };
+    // Reviewer case A — fully masked, huge K: uniform.
+    assert_eq!(run(&[0.0, 1e38], &[0.0, 0.0]), vec![4.0, 4.0]);
+    // Reviewer case C — fully masked, huge negative K: uniform, no NaN.
+    let out = run(&[-1e38, -1e38], &[0.0, 0.0]);
+    assert!(out.iter().all(|x| x.is_finite()));
+    assert_eq!(out, vec![4.0, 4.0]);
+    // Reviewer case B — the documented corner: uniform.
+    assert_eq!(run(&[f32::MIN, 0.0], &[1.0, 0.0]), vec![4.0, 4.0]);
+    // Poison-the-V: the padded key's weight is exactly zero through
+    // the fused kernel too.
+    let dims_p = [1u32, 2, 5, 3];
+    let (q, k, v, _m) = t3c_fixture(&dims_p, 99u64);
+    let mut poisoned = v.clone();
+    let (h, s, d) = (2usize, 5, 3);
+    for hh in 0..h {
+        for dd in 0..d {
+            poisoned[(hh * s + (s - 1)) * d + dd] = 1e30;
+        }
+    }
+    let mask = vec![1.0f32, 1.0, 1.0, 1.0, 0.0];
+    let shape_p = Shape::new(&dims_p).expect("fixture");
+    let q_t = GpuTensor::from_host(&ctx, &q, &shape_p).expect("upload");
+    let k_t = GpuTensor::from_host(&ctx, &k, &shape_p).expect("upload");
+    let clean_t = GpuTensor::from_host(&ctx, &v, &shape_p).expect("upload");
+    let poison_t = GpuTensor::from_host(&ctx, &poisoned, &shape_p).expect("upload");
+    let clean = q_t
+        .attention_fused(&k_t, &clean_t, &mask)
+        .expect("fused")
+        .to_host()
+        .expect("rb");
+    let poison = q_t
+        .attention_fused(&k_t, &poison_t, &mask)
+        .expect("fused")
+        .to_host()
+        .expect("rb");
+    assert_eq!(
+        bits(&clean),
+        bits(&poison),
+        "padded weight must be exactly 0"
+    );
+    assert!(clean.iter().all(|x| x.is_finite()));
+}
+
+#[test]
+#[serial_test::serial]
+fn typed_attention_fused_error_and_empty_contracts() {
+    let Some(backend) = gpu() else { return };
+    let ctx = TensorGpu::new(backend).into_shared();
+    let dims = [2u32, 2, 3, 2];
+    let n = (2 * 2 * 3 * 2) as usize;
+    let q = vec![0.0f32; n];
+    let k = vec![0.0f32; n];
+    let v = vec![0.0f32; n];
+    let shape = Shape::new(&dims).expect("fixture");
+    let q_t = GpuTensor::from_host(&ctx, &q, &shape).expect("upload");
+    let k_t = GpuTensor::from_host(&ctx, &k, &shape).expect("upload");
+    let v_t = GpuTensor::from_host(&ctx, &v, &shape).expect("upload");
+
+    // Shared validation: rank, K mismatch, mask length, mask values —
+    // the same errors as the composed door (one prologue).
+    let rank3 = Shape::new(&[2, 3, 2]).expect("fixture");
+    let q3 = GpuTensor::from_host(&ctx, &q[..12], &rank3).expect("upload");
+    match q3.attention_fused(&k_t, &v_t, &[1.0; 6]) {
+        Err(TensorError::RankMismatch { op, .. }) => assert_eq!(op, "attention"),
+        other => panic!("expected RankMismatch, got {other:?}"),
+    }
+    let k_bad = GpuTensor::from_host(&ctx, &[0.0f32; 32], &Shape::new(&[2, 2, 4, 2]).expect("f"))
+        .expect("upload");
+    match q_t.attention_fused(&k_bad, &v_t, &[1.0; 6]) {
+        Err(TensorError::BatchDimensionMismatch { op, .. }) => assert_eq!(op, "attention"),
+        other => panic!("expected BatchDimensionMismatch, got {other:?}"),
+    }
+    match q_t.attention_fused(&k_t, &v_t, &[1.0, 1.0, 1.0, 1.0, 1.0, 0.5]) {
+        Err(TensorError::InvalidMask { op, index, .. }) => {
+            assert_eq!((op, index), ("attention", 5));
+        }
+        other => panic!("expected InvalidMask, got {other:?}"),
+    }
+
+    // Empties — same shapes as the composed door.
+    for (dims, mask_len) in [
+        ([2u32, 1, 0, 3], 0usize),
+        ([2u32, 1, 3, 0], 6),
+        ([0u32, 2, 3, 2], 0),
+        ([2u32, 0, 3, 2], 6),
+    ] {
+        let n = dims.iter().map(|&x| x as usize).product::<usize>();
+        let shape = Shape::new(&dims).expect("fixture");
+        let q_t = GpuTensor::from_host(&ctx, &vec![0.0f32; n], &shape).expect("upload");
+        let k_t = GpuTensor::from_host(&ctx, &vec![0.0f32; n], &shape).expect("upload");
+        let v_t = GpuTensor::from_host(&ctx, &vec![0.0f32; n], &shape).expect("upload");
+        let got = q_t
+            .attention_fused(&k_t, &v_t, &vec![1.0f32; mask_len])
+            .expect("empty fused attention");
+        assert_eq!(got.shape().dims(), &dims, "dims {dims:?}");
+        assert_eq!(got.to_host().expect("rb").len(), n);
+    }
+
+    // Validate-before-empty: D=0 (empty output) with a 0.5 mask.
+    let shape_d0 = Shape::new(&[2u32, 1, 3, 0]).expect("fixture");
+    let q0 = GpuTensor::from_host(&ctx, &[], &shape_d0).expect("upload");
+    let k0 = GpuTensor::from_host(&ctx, &[], &shape_d0).expect("upload");
+    let v0 = GpuTensor::from_host(&ctx, &[], &shape_d0).expect("upload");
+    match q0.attention_fused(&k0, &v0, &[1.0, 1.0, 0.5, 1.0, 1.0, 1.0]) {
+        Err(TensorError::InvalidMask { op, index, .. }) => {
+            assert_eq!((op, index), ("attention", 2));
+        }
+        other => panic!("expected InvalidMask, got {other:?}"),
+    }
+}

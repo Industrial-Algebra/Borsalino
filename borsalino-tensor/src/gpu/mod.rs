@@ -94,12 +94,23 @@
 //! - **subnormal results** — the pinned FTZ/DAZ seam (T2a): the GPU
 //!   may flush them; comparisons accept the flushed form.
 //!
-//! The composed `attention` (T3b) adds no new seam: every kernel it
-//! chains is one of the measured forms above, and its cross-door
-//! drift is the softmax seam flowing through the V contraction —
-//! 7.1e-7 relative worst measured (bound 1e-5), because the seam
-//! lands on already-small probability tails that the contraction
-//! averages down. Its exact steps (scale, GEMM, the
+//! The composed `attention` (T3b) and the FUSED kernel (T3c) share
+//! one seam set: the composed path chains the measured forms above
+//! and drifts 7.1e-7 relative worst vs the CPU reference (bound
+//! 1e-5); the fused kernel replicates the composed arithmetic
+//! step-for-step in a single dispatch — pre-scaled `Q` multiply,
+//! fma-per-term scores, the mask select, the softmax order, the
+//! fma-per-term output contraction — so **fused and composed are
+//! bit-exact against each other** on one door, and the fused path's
+//! cross-door drift is the same softmax seam (measured 1.28e-6 on
+//! the same fixture class). The fused kernel never materializes the
+//! `[B,H,S,S]` scores or probabilities: one invocation per `(b,h,i)`
+//! row, serial within the row (the T2c discipline at row
+//! granularity), the K^T read replaced by swapped indexing. Pass 3
+//! accumulates j-outer with read-modify-write on the row's private
+//! output slice — one `exp` per `(i, j)`, the composed path's own exp
+//! count (its softmax kernel also evaluates `exp` in both its sum and
+//! write passes). Its exact steps (scale, GEMM, the
 //! `attention_mask` select, GEMM) carry no seam at all. The mask
 //! step REPLACES masked scores with exactly `f32::MIN` (not the
 //! candle/HF additive form — see `AttentionMask`'s docs): the
@@ -953,6 +964,63 @@ impl<B: GpuBackend> TensorGpu<B> {
         self.execute_binary::<crate::ops::l3::AttentionMask>(lhs, rhs, output_len, input_shapes)
     }
 
+    /// Execute the FUSED `attention` (T3c) — one invocation per
+    /// `(b,h,i)` row, serial within the row, no `[B,H,S,S]`
+    /// intermediate ever materialized (see the kernel docs). The
+    /// arithmetic mirrors the composed path step-for-step, so the
+    /// two are bit-exact against each other and share the same
+    /// cross-door seam set (the softmax `exp` only). Same contract,
+    /// same gate: Q/K/V `[B,H,S,D]` + mask `[B,S]`.
+    pub fn execute_attention(
+        &self,
+        q: &[f32],
+        k: &[f32],
+        v: &[f32],
+        mask: &[f32],
+        input_shapes: &[&Shape],
+    ) -> Result<Vec<f32>, TensorError> {
+        type K = crate::ops::l3::Attention;
+        require_f32_ports::<K>()?;
+        let out_shape = gate::<K>(
+            input_shapes,
+            &[q.len(), k.len(), v.len(), mask.len()],
+            q.len(),
+        )?;
+        validate_attention_mask(K::NAME, mask)?;
+        if out_shape.element_count() == 0 {
+            return Ok(Vec::new());
+        }
+        let dims = input_shapes[0].dims();
+        let (b, h, s) = (dims[0] as usize, dims[1] as usize, dims[2] as usize);
+        let rows = b
+            .checked_mul(h)
+            .and_then(|x| x.checked_mul(s))
+            .ok_or_else(|| TensorError::GpuDispatch {
+                op: K::NAME,
+                message: "row count overflows usize".to_string(),
+            })?;
+        let params = attention_params(input_shapes)?;
+        let params_buf = self.backend.create_buffer(&params).map_err(gpu_err::<K>)?;
+        Self::ensure_pipeline::<K>(&self.backend, &mut self.pipelines.borrow_mut())?;
+        let cache = self.pipelines.borrow();
+        let pipeline = cache.get(K::NAME).expect("just ensured");
+        let q_buf = self.backend.create_buffer(q).map_err(gpu_err::<K>)?;
+        let k_buf = self.backend.create_buffer(k).map_err(gpu_err::<K>)?;
+        let v_buf = self.backend.create_buffer(v).map_err(gpu_err::<K>)?;
+        let m_buf = self.backend.create_buffer(mask).map_err(gpu_err::<K>)?;
+        let out_len = usize::try_from(out_shape.element_count()).expect("gate caps at u32::MAX");
+        let out_buf = self
+            .backend
+            .create_buffer_uninit::<f32>(out_len)
+            .map_err(gpu_err::<K>)?;
+        let buffers: Vec<&GpuBuffer> = vec![&q_buf, &k_buf, &v_buf, &m_buf, &out_buf, &params_buf];
+        self.backend
+            .dispatch(pipeline, &buffers, workgroup_count(rows))
+            .map_err(gpu_err::<K>)?;
+        let result: Vec<f32> = self.backend.read_buffer(&out_buf).map_err(gpu_err::<K>)?;
+        Ok(result)
+    }
+
     /// Execute `tanh` (T3a) — elementwise, the transcendental
     /// equivalence class (measured ulp bound, see the module docs).
     pub fn execute_tanh(
@@ -1272,6 +1340,54 @@ impl GpuKernel for crate::ops::l3::AttentionMask {
     fn params(_input_shapes: &[&Shape]) -> Result<Vec<u32>, TensorError> {
         Ok(Vec::new())
     }
+}
+
+impl GpuKernel for crate::ops::l3::Attention {
+    const SOURCE: &'static str = kernels::FUSED_ATTENTION;
+    const ENTRY: &'static str = "attention";
+
+    fn params(input_shapes: &[&Shape]) -> Result<Vec<u32>, TensorError> {
+        attention_params(input_shapes)
+    }
+}
+
+/// The attention scale `1/sqrt(D)` — the ONE source of the host
+/// expression (the fused params, and the composed path's
+/// broadcast-multiply operand, both come from here, so the bits
+/// cannot drift between doors).
+pub(crate) fn attention_scale(d: u32) -> f32 {
+    1.0 / (d as f32).sqrt()
+}
+
+/// The fused attention kernel's params — `[B, H, S, D, scale_bits]`.
+fn attention_params(input_shapes: &[&Shape]) -> Result<Vec<u32>, TensorError> {
+    let dims = input_shapes[0].dims();
+    Ok(vec![
+        dims[0],
+        dims[1],
+        dims[2],
+        dims[3],
+        attention_scale(dims[3]).to_bits(),
+    ])
+}
+
+/// The attention mask's `{0.0, 1.0}` restriction — the ONE copy of
+/// the value check, shared by the typed door's prologue and the
+/// harness entry (r1 #82 P1: the harness previously trusted mask
+/// values the typed door rejects, and its empty short-circuit
+/// bypassed even that). Runs BEFORE the empty return on both doors.
+pub(crate) fn validate_attention_mask(op: &'static str, mask: &[f32]) -> Result<(), TensorError> {
+    for (index, &m) in mask.iter().enumerate() {
+        if !(m == 0.0 || m == 1.0) {
+            return Err(TensorError::InvalidMask {
+                op,
+                port: 3,
+                index,
+                value_bits: m.to_bits(),
+            });
+        }
+    }
+    Ok(())
 }
 
 impl GpuKernel for crate::ops::l3::Tanh {

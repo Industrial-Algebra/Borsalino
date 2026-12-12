@@ -21,6 +21,7 @@ use borsalino_tensor::exec::{Executable, View};
 use borsalino_tensor::ops::l0::{Cast, Copy};
 use borsalino_tensor::ops::l1::{MaskedMean, Max, Sum};
 use borsalino_tensor::ops::l2::MatMul;
+use borsalino_tensor::ops::l3::Attention;
 use borsalino_tensor::oracle::{Bits, check_bit_identical, check_expected};
 use common::{bits, f32_layout, view};
 
@@ -61,6 +62,42 @@ fn every_op_is_replayable_bit_for_bit() {
     let mut second = [0.0f32; 1];
     Sum::execute(view(&wide_layout, &wide), &mut first).unwrap();
     Sum::execute(view(&wide_layout, &wide), &mut second).unwrap();
+    assert_eq!(bits(&first), bits(&second));
+
+    // T3b: the composed attention reference, twice — every loop is a
+    // fixed serial order, so the bits cannot move between runs.
+    let (b, h, s, d) = (2usize, 2, 5, 4);
+    let n = b * h * s * d;
+    let q: Vec<f32> = (0..n).map(|i| (i as f32) * 0.37 - 5.0).collect();
+    let k: Vec<f32> = (0..n).map(|i| (i as f32) * 0.29 - 3.0).collect();
+    let v: Vec<f32> = (0..n).map(|i| (i as f32) * 0.53 - 7.0).collect();
+    let mask: Vec<f32> = (0..b * s)
+        .map(|i| if i < s || (i - s) < 3 { 1.0 } else { 0.0 })
+        .collect();
+    let q_l = f32_layout(&[b as u32, h as u32, s as u32, d as u32]);
+    let m_l = f32_layout(&[b as u32, s as u32]);
+    let mut first = vec![0.0f32; n];
+    let mut second = vec![0.0f32; n];
+    Attention::execute(
+        (
+            view(&q_l, &q),
+            view(&q_l, &k),
+            view(&q_l, &v),
+            view(&m_l, &mask),
+        ),
+        &mut first,
+    )
+    .unwrap();
+    Attention::execute(
+        (
+            view(&q_l, &q),
+            view(&q_l, &k),
+            view(&q_l, &v),
+            view(&m_l, &mask),
+        ),
+        &mut second,
+    )
+    .unwrap();
     assert_eq!(bits(&first), bits(&second));
 
     // A masked pool, twice, on subnormal-magnitude data.
