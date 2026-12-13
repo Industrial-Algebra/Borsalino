@@ -85,6 +85,27 @@ All notable changes to Borsalino are documented in this file.
   observed non-kill on this stack (fresh device pages read as zero —
   the buffer's content is non-contractual; the zero-init is
   correctness by construction, documented in the kernel).
+- T4b — the perf gates (always-on, `tests/gpu_perf.rs`) + the
+  measured crossover: the fused attention carries a regression gate
+  (fused <= composed x 1.5, Duration-integer arithmetic — fused*2
+  <= composed*3) pinned in its measured WIN region (small S: the
+  composed path's five per-op vkQueueWaitIdle dispatches are a ~3ms
+  floor; small D: no register spill), plus >10x absolute clamps at
+  every gate shape and a clamps-only case at the large-S shape
+  where fused loses BY DESIGN (0.36x measured — the crossover sits
+  near S=48-64 at D=64 and past S=128 at D<=16). Bit-exactness
+  asserted at every gate shape before any timing. The crossover
+  sweep runs printed-not-asserted on every GPU run (13 shapes,
+  free perf telemetry in CI logs). Both gates mutation-verified:
+  kernel x16 slowdown trips the ratio gate (observed 5.6x rise);
+  a below-measurement clamp trips the clamp assert. The crossover
+  doc (docs/perf/2026-12-13-fused-attention-crossover.md) records
+  the table, the two floors (dispatch overhead vs the D-wide
+  accumulator's register-spill latency — flat-in-B/H wall-clock and
+  D-scaling are the evidence), the r2 zero-init fix's measured
+  perf-neutrality (A/B), the min-of-N methodology note (the T3c-era
+  2.1x was single-shot inflation of composed), and the two future
+  fixes (dd-tiled fused kernel; fence-per-dispatch composed waits).
 
 
 ### Added — the fused 4-D attention kernel (borsalino-tensor T3c)
