@@ -66,6 +66,7 @@ version = "0.1.0"
 dependencies = [
  "borsalino",
  "katakuri",
+ "serde_json",
  "serial_test",
  "thiserror",
 ]

@@ -111,6 +111,7 @@ pub mod manifest;
 pub mod op;
 pub mod ops;
 pub mod oracle;
+pub mod path;
 
 /// WGSL-kernel execution through Borsalino (T2a; feature `gpu`). The
 /// CPU reference in [`cpu`] remains the equivalence oracle and the

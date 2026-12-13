@@ -4,6 +4,40 @@ All notable changes to Borsalino are documented in this file.
 
 ## [Unreleased]
 
+### Added (borsalino-tensor) — T4a: the golden embedding path
+
+- `path::SentenceEncoder` — the composed sentence-embedding path
+  (handover §5) over ONE real BERT encoder layer + attention-masked
+  mean pooling + L2 normalization: two twins running the SAME op
+  sequence (the CPU twin through the `Executable` references — the
+  oracle; the GPU twin through the typed door with the fused
+  attention and the real `reshape` view transitions).
+- The golden fixtures (`tests/fixtures/golden_minilm_path/`): the
+  verbatim published MiniLM-L6-H384 layer-0 weights (word table
+  pruned to the corpus vocabulary — verbatim rows, 142 of 30522),
+  the corpus SHARED with Katakuri's tokenizer golden vectors (26
+  singles + 3 padded batch rows — both halves of the
+  sentence-embedding story prove against the same corpus), and
+  expected outputs from a numpy f32 reference implementing the
+  contract semantics (select-MIN masking, q-pre-scale, tanh gelu,
+  biased-variance LayerNorm eps 1e-12). The erf-vs-tanh gelu
+  deviation vs the published model's exact forward pass is measured
+  and recorded (max_abs 7.25e-5) for a future gelu_erf op.
+- The head split: `[S, H] -> [heads, S, D]` as `transpose ->
+  reshape -> transpose_last2` — a REAL permutation, discovered the
+  hard way (a flat `[S, H]` re-viewed as `[1, heads, S, D]`
+  scrambles tokens and heads; the bug measured 4.4e-1 before the
+  fix and is the golden suite's headline catch).
+- Measured (5080/Vulkan, 29 cases): CPU twin vs numpy fixture
+  5.3e-7 vector-rel (bound 1e-5); GPU twin vs fixture 5.155e-7
+  (bound 1e-5); GPU twin vs CPU twin 3.106e-7 (bound 1e-5); GPU
+  determinism bit-identical across repeat runs.
+- 5 path mutations killed with observed failures: the split and
+  merge permutations dropped (0.696/0.594 — the scrambling
+  signature), the FFN residual dropped, gelu replaced by identity,
+  and the L2 normalization removed.
+
+
 ### Added — the fused 4-D attention kernel (borsalino-tensor T3c)
 
 - `GpuTensor::attention_fused` + the harness `execute_attention`:

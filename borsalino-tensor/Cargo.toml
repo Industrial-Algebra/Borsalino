@@ -51,3 +51,6 @@ borsalino = { version = "0.8", path = "..", features = ["vulkan", "metal"] }
 # GPU tests serialise (driver state is not safe under concurrent device
 # creation — the substrate's own discipline).
 serial_test = "3"
+# The golden-path tests parse the committed fixture index (JSON, hand
+# schema `borsalino-tensor/golden-minilm-path/1` — no fixture DSL).
+serde_json = "1"
