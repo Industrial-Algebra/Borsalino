@@ -1433,6 +1433,55 @@ fn k(@builtin(global_invocation_id) gid: vec3<u32>) {
         assert!(split_sizes_header("// language: metal1.0\nno header").is_none());
     }
 
+    /// `naga_msl_fixup` must carry each runtime-sized array's element type
+    /// from naga's `typedef <T> type_N[1];` into the rewritten parameter:
+    /// `array<u32>` is `device const uint*`, never `float*`.
+    #[test]
+    fn fixup_preserves_array_element_types() {
+        // The shape naga 27 emits (binding per line, alias per array).
+        let msl = "\
+typedef float type_1[1];
+typedef uint type_2[1];
+
+kernel void k(
+  metal::uint3 gid [[thread_position_in_grid]]
+, device type_1 const& xs [[buffer(0)]]
+, device type_2 const& params [[buffer(1)]]
+, device type_2& out [[buffer(2)]]
+) {
+  out[0] = params[0] + uint(xs[0]);
+}
+";
+        let fixed = naga_msl_fixup(msl);
+        assert!(fixed.contains("device const float* xs [[buffer(0)]]"), "{fixed}");
+        assert!(fixed.contains("device const uint* params [[buffer(1)]]"), "{fixed}");
+        assert!(fixed.contains("device uint* out [[buffer(2)]]"), "{fixed}");
+        assert!(
+            !fixed.contains("type_"),
+            "recorded typedef aliases must not survive: {fixed}"
+        );
+        assert!(
+            fixed.contains("uint3 gid"),
+            "the unrelated metal::uint3 rewrite stays: {fixed}"
+        );
+    }
+
+    /// An array alias with no recorded typedef is left exactly as naga
+    /// emitted it — both the use and its typedef. Guessing `float` is the
+    /// bug this replaces.
+    #[test]
+    fn fixup_leaves_unrecorded_array_aliases_untouched() {
+        let msl = "\
+typedef float type_1[2];
+
+kernel void k(
+  device type_9 const& odd [[buffer(0)]]
+) {
+}
+";
+        assert_eq!(naga_msl_fixup(msl), msl);
+    }
+
     /// naga renames MSL-reserved entry-point names: `main` is forbidden
     /// by the Metal Shading Language Specification (section 1.4.4), so a
     /// WGSL `fn main` emits a differently-named MSL kernel — and the
@@ -1653,6 +1702,42 @@ fn k(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
 
         // Normal destruction — see add_one_kernel.
+    }
+
+    /// Regression (Metal verification 2026-12, Finding 1): the MSL fix-up
+    /// rewrote every runtime-sized array binding to `float*`, erasing the
+    /// element type naga carries in `typedef <T> type_N[1];`. A
+    /// `params: array<u32>` buffer was therefore read as `float` and
+    /// converted, so small integers — denormal `f32` bit patterns — came
+    /// back as `0u`. The values hit every class: denormals, `-0.0`, and a
+    /// normal.
+    #[test]
+    #[serial_test::serial]
+    fn u32_storage_binding_keeps_its_element_type() {
+        let Some(backend) = test_device() else { return };
+
+        let wgsl = r#"
+            @group(0) @binding(0) var<storage, read> params: array<u32>;
+            @group(0) @binding(1) var<storage, read_write> out: array<u32>;
+
+            @compute @workgroup_size(64)
+            fn echo_params(@builtin(global_invocation_id) gid: vec3<u32>) {
+                let i = gid.x;
+                if (i >= 4u) { return; }
+                out[i] = params[i];
+            }
+        "#;
+
+        let params: [u32; 4] = [11, 7, 0x8000_0000, 0x4049_0fdb];
+        let pipeline = backend.compile("echo_params", wgsl).unwrap();
+        let input = backend.create_buffer(&params).unwrap();
+        let output = backend.create_buffer_uninit::<u32>(4).unwrap();
+        backend
+            .dispatch(&pipeline, &[&input, &output], (1, 1, 1))
+            .unwrap();
+
+        let result: Vec<u32> = backend.read_buffer(&output).unwrap();
+        assert_eq!(result, params.to_vec());
     }
 
     // ── View-binding runtime tests (T2d-1's deferred Metal
