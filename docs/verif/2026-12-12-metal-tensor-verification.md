@@ -3,7 +3,7 @@
 - **Date:** 2026-12-12
 - **Machine:** `hantaro` (Apple Silicon ARM64, `Darwin 27.0.0`, `RELEASE_ARM64_T6050`)
 - **`develop` HEAD:** `dc10b2d` (`Merge pull request #83 from Industrial-Algebra/feat/tensor-t4a-golden-embedding`)
-- **Verdict:** **HOLD RELEASE TRAIN** — 3 Metal-specific blockers identified (two in `src/metal.rs` / naga-MSL codegen, one in Metal `tanh` / `gelu_tanh` fast-math).
+- **Verdict:** **HOLD RELEASE TRAIN** — 1 seam exceedance (`tanh` / `gelu_tanh`; suspected fast-math, unverified) + 2 backend findings diagnosed from emitted MSL and source. No fix has been applied, so no finding is confirmed by a passing re-run.
 
 ---
 
@@ -63,7 +63,7 @@ Per the seam discipline (§3 of the handoff), no bounds were widened and no test
   uint rows = params[0];
   ```
 - **Effect:** In MSL, reading `uint` from `device const float*` performs an implicit `float`→`uint` conversion on the raw `u32` bit pattern. Small integer dimensions/indices (e.g. `11` = `0x0000000B`) are denormal `f32` values (`~1.5e-44`) that convert to `0u`.
-- **Impact:** Breaks every `params`-carrying kernel (`transpose_2d`, `transpose_last2`, `broadcast_*`, `rowwise_l2_norm`, `masked_mean`, `matmul`, `batched_matmul`, `softmax`, `layer_norm`, `fused_attention`) and `gather` (`indices: array<u32>`). Accounts for 32 of the 37 failures across `gpu_l0`–`gpu_golden`.
+- **Impact:** Breaks every `params`-carrying kernel (`transpose_2d`, `transpose_last2`, `broadcast_*`, `rowwise_l2_norm`, `masked_mean`, `matmul`, `batched_matmul`, `softmax`, `layer_norm`, `fused_attention`) and `gather` (`indices: array<u32>`). The failure pattern is consistent with this cause; the remaining 32 of the 37 failures are attributed to it by subtraction (37 − 2 Finding 2 − 3 Finding 3), not confirmed per test or by a fixing re-run.
 
 ### Finding 2 (Blocker): `arrayLength` underflows `uint` on 0-byte buffers (78s GPU hang)
 
@@ -77,7 +77,7 @@ Per the seam discipline (§3 of the handoff), no bounds were widened and no test
 
 ### Finding 3 (Seam / Fast-Math): `metal::tanh` & `gelu_tanh` exceed measured bounds
 
-- **Location:** `src/metal.rs:1277` (`newLibraryWithSource:options:error:` passes `options: nil`, which enables Metal's default `fastMathEnabled = YES`).
+- **Likely cause (not verified by experiment):** `src/metal.rs:1277` compiles with `newLibraryWithSource:options:error:` and `options: nil`, which is Metal's default `fastMathEnabled = YES`. Confirm by re-running with fast-math disabled.
 - **Observed:**
   - `gpu_transcendental_seam_distances`: `tanh` max **2,376,221,280 ulp** (vs 5080's 1 ulp).
   - `gpu_tanh_matches_cpu_within_measured_seams`: `tanh[1]: gpu 0 (0x00000000) vs cpu 1.1754944e-38 (0x00800000)` (`f32::MIN_POSITIVE` flushes to `0.0`).
