@@ -208,10 +208,22 @@ fn msl_cache_dir() -> std::path::PathBuf {
         .join("borsalino")
 }
 
-/// Key of a WGSL source's cache entry: FNV-1a over the source bytes.
+/// Format version of the on-disk MSL cache. Folded into
+/// [`msl_cache_key`], so a cache written under another version is a
+/// miss. Bump whenever the cached MSL's meaning changes — the output of
+/// [`naga_msl_fixup`] or the compile options — or stale MSL keeps being
+/// served for the same WGSL.
+const MSL_CACHE_FORMAT_VERSION: u64 = 2;
+
+/// Key of a WGSL source's cache entry: FNV-1a over
+/// [`MSL_CACHE_FORMAT_VERSION`] and the source bytes.
 fn msl_cache_key(wgsl_source: &str) -> u64 {
     let mut hash: u64 = 0xcbf29ce484222325;
-    for &b in wgsl_source.as_bytes() {
+    for &b in MSL_CACHE_FORMAT_VERSION
+        .to_le_bytes()
+        .iter()
+        .chain(wgsl_source.as_bytes())
+    {
         hash ^= u64::from(b);
         hash = hash.wrapping_mul(0x100000001b3);
     }
