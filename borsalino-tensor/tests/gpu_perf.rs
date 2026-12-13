@@ -111,12 +111,13 @@ fn time_both(
                 q_t.attention(&k_t, &v_t, &mask).expect("composed")
             };
             let dt = t0.elapsed();
-            // The timed region is the dispatch (submit + the
-            // synchronous queue-drain wait) plus the result's
-            // destructor — readback is deliberately OUTSIDE: no
-            // to_host runs in this closure. The drop keeps the
-            // result tensor alive past the timing so the measured
-            // region owns the full dispatch lifetime.
+            // The timed region is the dispatch call ALONE — submit
+            // plus the synchronous queue-drain wait; the typed door
+            // blocks until the GPU work completes, so the measurement
+            // covers the full execution. `elapsed()` runs BEFORE the
+            // drop, so the result's destructor is outside the timing
+            // too, and no to_host runs in this closure — readback is
+            // deliberately unmeasured.
             drop(out);
             if dt < best {
                 best = dt;

@@ -52,11 +52,17 @@ with the submit-and-wait segment under the compute queue's mutex
 (`src/vulkan.rs`; the r1 #61 fix makes concurrent submissions
 serialize — correct-but-conservative). Uploads (`from_host`) stage
 through `create_buffer`, not the dispatch entry, and do not count.
-Six dispatches ≈ 3 ms of fixed cost. The GPU work under it is nearly
-free at these sizes: composed grows only 1.45× from S = 16 to S = 512
-at B·H = 4 (2.94 → 4.26 ms), and 2.11× on the H = 12 row (3.15 →
-6.64 ms), because the GEMMs and softmax are a few hundred µs of
-actual compute riding on ~3 ms of dispatch.
+Six dispatches ≈ 3 ms of fixed cost. What sits ABOVE the floor is
+only bounded, not separately measured (no isolated-kernel timings
+exist for the composed ops): composed grows 1.45× from S = 16 to
+S = 512 at B·H = 4 (2.94 → 4.26 ms) and 2.11× on the H = 12 row
+(3.15 → 6.64 ms) — at the large end that leaves ~3.6 ms above the
+floor reading (6.64 − ~3.0), which is compute, per-dispatch
+size-scaling, or both; the decomposition is an inference from the
+table's arithmetic, not a measurement. What the table DOES
+establish: at the small-S end — the fused door's win region — the
+floor dominates composed (its time is flat while S grows 8×), which
+is the regime the gates pin.
 
 **The fused path's slope is its D-wide per-row working set.** One
 invocation owns one output row and walks S iterations, and the
