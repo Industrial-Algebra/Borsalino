@@ -198,6 +198,26 @@ fn emitted_entry_name(
         .map(|name| name.clone())
 }
 
+/// Cache directory: `$XDG_CACHE_HOME/borsalino`, else `~/.cache/borsalino`.
+fn msl_cache_dir() -> std::path::PathBuf {
+    std::env::var("XDG_CACHE_HOME")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|_| {
+            std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".cache")
+        })
+        .join("borsalino")
+}
+
+/// Key of a WGSL source's cache entry: FNV-1a over the source bytes.
+fn msl_cache_key(wgsl_source: &str) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for &b in wgsl_source.as_bytes() {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
 /// Binding numbers of module globals carrying runtime-sized arrays, in
 /// **module declaration order** — this is the field order of naga's
 /// synthesized `struct _mslBufferSizes` (one `uint sizeN;` per such
@@ -716,20 +736,12 @@ impl GpuBackend for MetalBackend {
         // Best-effort disk cache (completes compile_cached's design — the
         // MSL carries the sizes header so the layout round-trips).
         {
-            let dir = std::env::var("XDG_CACHE_HOME")
-                .map(std::path::PathBuf::from)
-                .unwrap_or_else(|_| {
-                    std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default())
-                        .join(".cache")
-                })
-                .join("borsalino");
+            let dir = msl_cache_dir();
             let _ = std::fs::create_dir_all(&dir);
-            let mut hash: u64 = 0xcbf29ce484222325;
-            for &b in wgsl_source.as_bytes() {
-                hash ^= b as u64;
-                hash = hash.wrapping_mul(0x100000001b3);
-            }
-            let path = dir.join(format!("{entry_point}_{hash:016x}.msl"));
+            let path = dir.join(format!(
+                "{entry_point}_{:016x}.msl",
+                msl_cache_key(wgsl_source)
+            ));
             let _ = std::fs::write(
                 &path,
                 format!(
@@ -1170,21 +1182,12 @@ impl GpuBackend for MetalBackend {
     }
 
     fn compile_cached(&self, entry_point: &str, wgsl_source: &str) -> Result<ComputePipeline> {
-        let cache_dir = std::env::var("XDG_CACHE_HOME")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|_| {
-                let home = std::env::var("HOME").unwrap_or_default();
-                std::path::PathBuf::from(home).join(".cache")
-            })
-            .join("borsalino");
+        let cache_dir = msl_cache_dir();
         let _ = std::fs::create_dir_all(&cache_dir);
-
-        let mut hash: u64 = 0xcbf29ce484222325;
-        for &byte in wgsl_source.as_bytes() {
-            hash ^= byte as u64;
-            hash = hash.wrapping_mul(0x100000001b3);
-        }
-        let cache_path = cache_dir.join(format!("{entry_point}_{hash:016x}.msl"));
+        let cache_path = cache_dir.join(format!(
+            "{entry_point}_{:016x}.msl",
+            msl_cache_key(wgsl_source)
+        ));
 
         if let Ok(cached_msl) = std::fs::read_to_string(&cache_path) {
             // The first line must carry the sizes header (see
@@ -1883,6 +1886,20 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
 }
 "#;
 
+    /// Restores `XDG_CACHE_HOME` on drop, even if the test panics — a
+    /// leaked override would poison every later serial test's cache path
+    /// (r2 P3). `var_os`, not `var`: an env var set to non-UTF-8 bytes is
+    /// still restorable as OsString.
+    struct RestoreEnv(Option<std::ffi::OsString>);
+    impl Drop for RestoreEnv {
+        fn drop(&mut self) {
+            match self.0.take() {
+                Some(v) => unsafe { std::env::set_var("XDG_CACHE_HOME", v) },
+                None => unsafe { std::env::remove_var("XDG_CACHE_HOME") },
+            }
+        }
+    }
+
     /// r1 P1 regression: a legacy-format cache (sizes header WITHOUT the
     /// emitted-entry field) must be treated as a MISS. The pre-fix
     /// compile wrote the cache BEFORE the function lookup failed, so a
@@ -1912,18 +1929,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
         let _ = std::fs::remove_dir_all(&tmp);
         let _ = std::fs::create_dir_all(&tmp);
         // A drop guard restores the variable even if an assertion below
-        // panics — a leaked override would poison every later serial
-        // test's cache path (r2 P3). `var_os`, not `var`: an env var
-        // set to non-UTF-8 bytes is still restorable as OsString.
-        struct RestoreEnv(Option<std::ffi::OsString>);
-        impl Drop for RestoreEnv {
-            fn drop(&mut self) {
-                match self.0.take() {
-                    Some(v) => unsafe { std::env::set_var("XDG_CACHE_HOME", v) },
-                    None => unsafe { std::env::remove_var("XDG_CACHE_HOME") },
-                }
-            }
-        }
+        // panics — see `RestoreEnv`.
         let _guard = RestoreEnv(std::env::var_os("XDG_CACHE_HOME"));
         unsafe { std::env::set_var("XDG_CACHE_HOME", &tmp) };
 
@@ -1939,11 +1945,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
             .insert("main".into(), msl::EntryPointResources::default());
         let (msl_body, _) =
             msl::write_string(&module, &info, &msl_opts, &msl::PipelineOptions::default()).unwrap();
-        let mut hash: u64 = 0xcbf29ce484222325;
-        for &b in wgsl.as_bytes() {
-            hash ^= b as u64;
-            hash = hash.wrapping_mul(0x100000001b3);
-        }
+        let hash = msl_cache_key(wgsl);
         let path = tmp.join("borsalino").join(format!("main_{hash:016x}.msl"));
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         // Legacy format: header WITHOUT the ` fn <name>` field.
@@ -1976,6 +1978,65 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
 
         // The env guard (above) restores XDG_CACHE_HOME on scope exit,
         // panic or not.
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// The cache key includes `MSL_CACHE_FORMAT_VERSION`. MSL cached under
+    /// the pre-version key (bare FNV-1a of the WGSL) predates the fix-up
+    /// that keeps binding element types; serving it would resurrect
+    /// Finding 1 for every `compile_cached` user. A file is staged at the
+    /// OLD key with a body that cannot compile: serving it fails, a miss
+    /// compiles fresh and writes at the NEW key.
+    #[test]
+    #[serial_test::serial]
+    fn pre_version_cache_key_is_a_miss() {
+        let Some(backend) = test_device() else { return };
+        let wgsl = r#"
+@group(0) @binding(0) var<storage, read> input: array<f32>;
+@group(0) @binding(1) var<storage, read_write> output: array<f32>;
+@compute @workgroup_size(64)
+fn k(@builtin(global_invocation_id) id: vec3<u32>) {
+    if (id.x >= arrayLength(&input)) { return; }
+    output[id.x] = input[id.x] + 2.0;
+}
+"#;
+        let tmp = std::env::temp_dir().join("borsalino_pre_version_cache_test");
+        let _ = std::fs::remove_dir_all(&tmp);
+        let dir = tmp.join("borsalino");
+        let _ = std::fs::create_dir_all(&dir);
+        let _guard = RestoreEnv(std::env::var_os("XDG_CACHE_HOME"));
+        unsafe { std::env::set_var("XDG_CACHE_HOME", &tmp) };
+
+        // The pre-version key: FNV-1a over the WGSL bytes alone.
+        let mut old_key: u64 = 0xcbf29ce484222325;
+        for &b in wgsl.as_bytes() {
+            old_key ^= u64::from(b);
+            old_key = old_key.wrapping_mul(0x100000001b3);
+        }
+        let stale = dir.join(format!("k_{old_key:016x}.msl"));
+        std::fs::write(
+            &stale,
+            format!(
+                "{}\nkernel void k() {{ this is not metal }}",
+                make_sizes_header(&[0, 1], "k")
+            ),
+        )
+        .unwrap();
+
+        let pipeline = backend.compile_cached("k", wgsl);
+        let p = match pipeline {
+            Ok(p) => p,
+            Err(e) => panic!("a pre-version cache must be a miss, never served: {e:?}"),
+        };
+        let input = backend.create_buffer(&[1.0f32, 2.0, 3.0, 4.0]).unwrap();
+        let output = backend.create_buffer_uninit::<f32>(4).unwrap();
+        backend.dispatch(&p, &[&input, &output], (1, 1, 1)).unwrap();
+        let got: Vec<f32> = backend.read_buffer(&output).unwrap();
+        assert_eq!(got, vec![3.0, 4.0, 5.0, 6.0]);
+
+        let fresh = dir.join(format!("k_{:016x}.msl", msl_cache_key(wgsl)));
+        assert!(fresh.is_file(), "cache rewritten at the versioned key");
+
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
