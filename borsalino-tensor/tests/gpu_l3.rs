@@ -961,7 +961,8 @@ fn fused_attention_perf_smoke_vs_composed() {
             .collect();
         let shape = Shape::new(&dims).expect("fixture");
 
-        // Composed: five separate dispatches with two [B,H,S,S]
+        // Composed: six separate dispatches (mul, transpose_last2,
+        // matmul, mask, softmax, matmul) with two [B,H,S,S]
         // intermediates (through the typed door, as the consumer runs it).
         let q_t = GpuTensor::from_host(&ctx, &q, &shape).expect("upload");
         let k_t = GpuTensor::from_host(&ctx, &k, &shape).expect("upload");

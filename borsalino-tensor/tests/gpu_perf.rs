@@ -11,8 +11,9 @@
 //! fails hard under `BORSALINO_TENSOR_REQUIRE_GPU` if none does.
 //!
 //! Timing methodology: each door gets warm-up dispatches (pipeline
-//! compile + first-touch effects out of the measurement), then N
-//! timed repeats; the MINIMUM is the estimate. The minimum is the
+//! compile + first-touch effects, run OUTSIDE the measurement —
+//! warm-up samples must never enter the minimum), then N timed
+//! repeats; the MINIMUM of the timed repeats is the estimate. The minimum is the
 //! honest "how fast does this path run absent interference" — the
 //! noise floor only ever ADDS time, so min-of-N is the robust
 //! statistic for a gate that must not flake on a loaded CI runner.
@@ -87,8 +88,22 @@ fn time_both(
     let k_t = GpuTensor::from_host(ctx, &k, &shape).expect("upload");
     let v_t = GpuTensor::from_host(ctx, &v, &shape).expect("upload");
     let run = |fused: bool| -> Duration {
+        // Warm-ups run OUTSIDE the measurement — their samples must
+        // never enter the minimum (r1 #84: a warm-up faster than
+        // every timed sample used to win the min outright — samples
+        // [1, 2, 10, 11, 12, 13, 14] returned 1, not 10). They exist
+        // to absorb the pipeline compile and first-dispatch
+        // allocator effects so the timed reps measure steady state.
+        for _ in 0..warmups {
+            let out = if fused {
+                q_t.attention_fused(&k_t, &v_t, &mask).expect("fused")
+            } else {
+                q_t.attention(&k_t, &v_t, &mask).expect("composed")
+            };
+            drop(out);
+        }
         let mut best = Duration::MAX;
-        for _ in 0..warmups + reps {
+        for _ in 0..reps {
             let t0 = Instant::now();
             let out = if fused {
                 q_t.attention_fused(&k_t, &v_t, &mask).expect("fused")
@@ -96,10 +111,12 @@ fn time_both(
                 q_t.attention(&k_t, &v_t, &mask).expect("composed")
             };
             let dt = t0.elapsed();
-            // The readback is INSIDE the timed region: every typed
-            // dispatch synchronizes, but the result tensor's buffer
-            // must also stay alive past the timing to keep the
-            // measurement honest about the path's full cost.
+            // The timed region is the dispatch (submit + the
+            // synchronous queue-drain wait) plus the result's
+            // destructor — readback is deliberately OUTSIDE: no
+            // to_host runs in this closure. The drop keeps the
+            // result tensor alive past the timing so the measured
+            // region owns the full dispatch lifetime.
             drop(out);
             if dt < best {
                 best = dt;
@@ -117,10 +134,10 @@ fn time_both(
 /// lives only in the fused door's WIN region — the shapes where the
 /// fused kernel is the RIGHT choice and a regression eats real
 /// margin: small S (the dispatch-overhead regime, where the
-/// composed path's five per-op `vkQueueWaitIdle` dispatches are the
-/// floor) and small D (the no-register-spill regime — the D-wide
-/// per-row accumulator is what spills at D = 64; see the crossover
-/// doc). Outside the win region the fused door is DOCUMENTED to
+/// composed path's six per-op dispatches — each a submit plus a
+/// `vkQueueWaitIdle` queue-drain — are the floor) and small D (the
+/// narrow per-row working set; the D-scaling fingerprint, see the
+/// crossover doc). Outside the win region the fused door is DOCUMENTED to
 /// lose (0.36x at [1,12,512,64]); there the gate is absolute
 /// clamps only — a catastrophic regression net that does not
 /// pretend the fused door should be competitive where it is not.
@@ -228,7 +245,9 @@ fn fused_attention_regression_gates() {
 /// land in the crossover doc; the asserts here are only the
 /// bit-exactness pins, never the timings. Kept in the suite (not
 /// `#[ignore]`d) so every GPU CI run re-records the table in its
-/// logs — a free perf telemetry trail.
+/// logs — visible under `--nocapture`/`--show-output` (default
+/// libtest capture hides a passing test's stderr; the Metal
+/// handoff's gate matrix already runs `--nocapture`).
 #[test]
 #[serial_test::serial]
 fn fused_vs_composed_crossover_sweep() {
