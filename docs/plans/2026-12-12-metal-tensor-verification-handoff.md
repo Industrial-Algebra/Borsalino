@@ -124,6 +124,17 @@ transfer:
 2. **The fma-vs-mul+add compile-chain re-fusion inference** (the #82
    r1 non-kill) is stack-specific evidence — it says nothing about
    Metal and no Metal claim should cite it.
+3. **The literal-zero-addend fold (r2 #83, the intermittent).** The
+   NVIDIA driver intermittently (per-process-stable, ~30-40% of
+   loaded runs) compiled `fma(p, v, 0.0)` — a LITERAL zero addend —
+   into a bare multiply, illegal per SPIR-V signed-zero semantics,
+   visible only on the -0.0 product corner. The kernels now avoid
+   every literal-zero fma addend (the fused attention zero-initializes
+   and accumulates through the read-modify-write). Watch for the same
+   fold class on Apple's compiler: the #82 r1 signed-zero fixture
+   (Q=K=0, V=-0.0) is exactly the canary — if fused-vs-composed
+   bit-exactness fails ONLY on that fixture on Metal, it is this
+   class, and the fix belongs in the kernel form, not the test.
 
 ## 6. What to record and where
 

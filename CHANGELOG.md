@@ -58,6 +58,33 @@ All notable changes to Borsalino are documented in this file.
   changes that update PINNED in the same commit) and the stack
   identity recorded (numpy 2.5.5 — byte-identical regeneration is
   stack-verified; other BLAS may shift within rounding).
+- r2 #83 fixes (1 P1, 1 P2): the reshape rule's count-based check
+  now validates ARITY and the dims port's rank BEFORE comparing
+  counts (it bypassed `infer` — which refuses for this rule — so it
+  also bypassed the arity check: empty inputs panicked at
+  `inputs[0]`, and a rank-2 dims port silently passed the count
+  comparison; both pinned). max_abs asserts component finiteness
+  BEFORE the fold — `f64::max(0.0, NaN) == 0.0`, so a NaN difference
+  folded away and the metric returned a passing 0.0 (the r1 fix's
+  assert-after-the-fold could never fire; the regression is pinned).
+- r2 #83, the INTERMITTENT the repeated suite runs exposed (a real
+  kernel fix): the fused attention's pass-3 j=0 peel — `fma(p0, v,
+  0.0)` with a LITERAL zero addend — intermittently compiled to a
+  bare multiply (observed: per-process-stable, ~30-40% of
+  full-suite runs, reproducible only after prior tests; identical
+  SPIR-V byte-for-byte across processes — the fold happens in the
+  driver's SPIR-V-to-SASS compilation, an illegal rewrite per
+  SPIR-V signed-zero semantics whose only visible damage is the
+  -0.0 product corner, invisible to positive values). The kernel now
+  ZERO-INITIALIZES the row and accumulates from j = 0 through the
+  read-modify-write form — the first term's addend is the STORED
+  0.0, a runtime load no compiler can fold, matching the composed
+  path's `acc = 0.0` bit-for-bit. Verified: 20/20 clean full-suite
+  runs post-fix (pre-fix ~35% failing); the pass-3 order-reversal
+  and mask-drop mutations still kill; the zero-init drop is an
+  observed non-kill on this stack (fresh device pages read as zero —
+  the buffer's content is non-contractual; the zero-init is
+  correctness by construction, documented in the kernel).
 
 
 ### Added — the fused 4-D attention kernel (borsalino-tensor T3c)
