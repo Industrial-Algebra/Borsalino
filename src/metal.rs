@@ -1453,8 +1453,14 @@ kernel void k(
 }
 ";
         let fixed = naga_msl_fixup(msl);
-        assert!(fixed.contains("device const float* xs [[buffer(0)]]"), "{fixed}");
-        assert!(fixed.contains("device const uint* params [[buffer(1)]]"), "{fixed}");
+        assert!(
+            fixed.contains("device const float* xs [[buffer(0)]]"),
+            "{fixed}"
+        );
+        assert!(
+            fixed.contains("device const uint* params [[buffer(1)]]"),
+            "{fixed}"
+        );
         assert!(fixed.contains("device uint* out [[buffer(2)]]"), "{fixed}");
         assert!(
             !fixed.contains("type_"),
