@@ -357,6 +357,131 @@ fn identifier(s: &str) -> &str {
 }
 
 // ═══════════════════════════════════════════════════════════════════
+// WGSL → MSL translation (device-independent)
+// ═══════════════════════════════════════════════════════════════════
+
+/// The device-independent product of translating one WGSL entry point.
+struct TranslatedMsl {
+    /// Post-processed MSL, ready for `newLibraryWithSource`.
+    msl: String,
+    /// Binding numbers of the runtime-array globals — the field order of
+    /// naga's `_mslBufferSizes` (see [`sizes_buffer_bindings`]).
+    sizes_bindings: Vec<u32>,
+    /// The entry-point name naga EMITTED, i.e. the name the compiled
+    /// library contains (see [`emitted_entry_name`]).
+    emitted_entry: String,
+}
+
+/// Translate one WGSL entry point to post-processed MSL — parse,
+/// validate, bind `@group(0) @binding(N)` to `buffer(N)`, emit, fix up.
+///
+/// Touches no device, so the whole chain is unit-testable.
+///
+/// # Errors
+///
+/// Returns [`GpuError::CompileFailed`] if the source does not parse,
+/// validate, or translate.
+fn translate_wgsl(entry_point: &str, wgsl_source: &str) -> Result<TranslatedMsl> {
+    let module = wgsl::parse_str(wgsl_source).map_err(|e| GpuError::CompileFailed {
+        entry: entry_point.into(),
+        message: e.emit_to_string(wgsl_source),
+    })?;
+
+    let mut validator = Validator::new(ValidationFlags::all(), Capabilities::all());
+    let info = validator
+        .validate(&module)
+        .map_err(|e| GpuError::CompileFailed {
+            entry: entry_point.into(),
+            message: e.emit_to_string(wgsl_source),
+        })?;
+
+    // Build resource binding map: @group(0) @binding(N) → buffer(N)
+    let mut resources = msl::BindingMap::new();
+    for (_, global) in module.global_variables.iter() {
+        if let Some(ref binding) = global.binding {
+            let mutable = matches!(
+                global.space,
+                naga::AddressSpace::Storage { access }
+                    if access.contains(naga::StorageAccess::STORE)
+            );
+            resources.insert(
+                naga::ResourceBinding {
+                    group: binding.group,
+                    binding: binding.binding,
+                },
+                msl::BindTarget {
+                    buffer: Some(binding.binding as msl::Slot),
+                    texture: None,
+                    sampler: None,
+                    external_texture: None,
+                    mutable,
+                },
+            );
+        }
+    }
+
+    let entry_resources = msl::EntryPointResources {
+        resources,
+        push_constant_buffer: None,
+        sizes_buffer: Some(30u8),
+    };
+
+    let mut msl_opts = msl::Options {
+        fake_missing_bindings: false,
+        bounds_check_policies: naga::proc::BoundsCheckPolicies {
+            index: naga::proc::BoundsCheckPolicy::Unchecked,
+            buffer: naga::proc::BoundsCheckPolicy::Unchecked,
+            image_load: naga::proc::BoundsCheckPolicy::Unchecked,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    msl_opts
+        .per_entry_point_map
+        .insert(entry_point.into(), entry_resources);
+
+    let (mut msl_source, translation) =
+        msl::write_string(&module, &info, &msl_opts, &msl::PipelineOptions::default()).map_err(
+            |e| GpuError::CompileFailed {
+                entry: entry_point.into(),
+                message: format!("MSL emission failed: {e}"),
+            },
+        )?;
+
+    // naga may have renamed the entry point (MSL reserves `main`,
+    // section 1.4.4) — the library contains the EMITTED name, so that
+    // is what must be looked up (and cached). A failed translation
+    // for the requested entry point is an error, not a fallback; an
+    // entry point absent from the module keeps the requested name
+    // (the library lookup then fails with the established error).
+    let emitted_entry = match emitted_entry_name(&module, &translation, entry_point) {
+        None => entry_point.to_string(),
+        Some(Err(e)) => {
+            return Err(GpuError::CompileFailed {
+                entry: entry_point.into(),
+                message: format!("entry point '{entry_point}' cannot be translated to MSL: {e}"),
+            });
+        }
+        Some(Ok(name)) => name,
+    };
+
+    // The naga buffer-sizes layout must be captured before MSL
+    // emission (it is a property of the module, and the dispatch
+    // paths bind per-pipeline layout entries — see
+    // `sizes_buffer_bindings`).
+    let sizes_bindings = sizes_buffer_bindings(&module);
+
+    // Fix naga MSL for Metal 3 compatibility
+    msl_source = naga_msl_fixup(&msl_source);
+
+    Ok(TranslatedMsl {
+        msl: msl_source,
+        sizes_bindings,
+        emitted_entry,
+    })
+}
+
+// ═══════════════════════════════════════════════════════════════════
 // MetalBackend
 // ═══════════════════════════════════════════════════════════════════
 
@@ -582,99 +707,11 @@ impl GpuBackend for MetalBackend {
     }
 
     fn compile(&self, entry_point: &str, wgsl_source: &str) -> Result<ComputePipeline> {
-        // Step 0: Translate WGSL → MSL via naga
-        let module = wgsl::parse_str(wgsl_source).map_err(|e| GpuError::CompileFailed {
-            entry: entry_point.into(),
-            message: e.emit_to_string(wgsl_source),
-        })?;
-
-        let mut validator = Validator::new(ValidationFlags::all(), Capabilities::all());
-        let info = validator
-            .validate(&module)
-            .map_err(|e| GpuError::CompileFailed {
-                entry: entry_point.into(),
-                message: e.emit_to_string(wgsl_source),
-            })?;
-
-        // Build resource binding map: @group(0) @binding(N) → buffer(N)
-        let mut resources = msl::BindingMap::new();
-        for (_, global) in module.global_variables.iter() {
-            if let Some(ref binding) = global.binding {
-                let mutable = matches!(
-                    global.space,
-                    naga::AddressSpace::Storage { access }
-                        if access.contains(naga::StorageAccess::STORE)
-                );
-                resources.insert(
-                    naga::ResourceBinding {
-                        group: binding.group,
-                        binding: binding.binding,
-                    },
-                    msl::BindTarget {
-                        buffer: Some(binding.binding as msl::Slot),
-                        texture: None,
-                        sampler: None,
-                        external_texture: None,
-                        mutable,
-                    },
-                );
-            }
-        }
-
-        let entry_resources = msl::EntryPointResources {
-            resources,
-            push_constant_buffer: None,
-            sizes_buffer: Some(30u8),
-        };
-
-        let mut msl_opts = msl::Options {
-            fake_missing_bindings: false,
-            bounds_check_policies: naga::proc::BoundsCheckPolicies {
-                index: naga::proc::BoundsCheckPolicy::Unchecked,
-                buffer: naga::proc::BoundsCheckPolicy::Unchecked,
-                image_load: naga::proc::BoundsCheckPolicy::Unchecked,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        msl_opts
-            .per_entry_point_map
-            .insert(entry_point.into(), entry_resources);
-
-        let (mut msl_source, translation) =
-            msl::write_string(&module, &info, &msl_opts, &msl::PipelineOptions::default())
-                .map_err(|e| GpuError::CompileFailed {
-                    entry: entry_point.into(),
-                    message: format!("MSL emission failed: {e}"),
-                })?;
-
-        // naga may have renamed the entry point (MSL reserves `main`,
-        // section 1.4.4) — the library contains the EMITTED name, so that
-        // is what must be looked up (and cached). A failed translation
-        // for the requested entry point is an error, not a fallback; an
-        // entry point absent from the module keeps the requested name
-        // (the library lookup then fails with the established error).
-        let emitted_entry = match emitted_entry_name(&module, &translation, entry_point) {
-            None => entry_point.to_string(),
-            Some(Err(e)) => {
-                return Err(GpuError::CompileFailed {
-                    entry: entry_point.into(),
-                    message: format!(
-                        "entry point '{entry_point}' cannot be translated to MSL: {e}"
-                    ),
-                });
-            }
-            Some(Ok(name)) => name,
-        };
-
-        // The naga buffer-sizes layout must be captured before MSL
-        // emission (it is a property of the module, and the dispatch
-        // paths bind per-pipeline layout entries — see
-        // `sizes_buffer_bindings`).
-        let sizes_bindings = sizes_buffer_bindings(&module);
-
-        // Fix naga MSL for Metal 3 compatibility
-        msl_source = naga_msl_fixup(&msl_source);
+        let TranslatedMsl {
+            msl: msl_source,
+            sizes_bindings,
+            emitted_entry,
+        } = translate_wgsl(entry_point, wgsl_source)?;
 
         // Best-effort disk cache (completes compile_cached's design — the
         // MSL carries the sizes header so the layout round-trips).
@@ -1528,6 +1565,45 @@ kernel void k(
 }
 ";
         assert_eq!(naga_msl_fixup(msl), msl);
+    }
+
+    /// Through real naga output, every storage binding keeps the element
+    /// type naga emitted — scalars and vectors, read-only and read-write.
+    #[test]
+    fn translation_keeps_binding_element_types() {
+        let wgsl = r#"
+@group(0) @binding(0) var<storage, read> params: array<u32>;
+@group(0) @binding(1) var<storage, read> pairs: array<vec2<f32>>;
+@group(0) @binding(2) var<storage, read_write> out: array<u32>;
+@group(0) @binding(3) var<storage, read> xs: array<f32>;
+
+@compute @workgroup_size(64)
+fn probe(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let i = gid.x;
+    if (i >= 4u) { return; }
+    out[i] = params[i] + u32(pairs[i].x) + u32(xs[i]);
+}
+"#;
+        let t = translate_wgsl("probe", wgsl).unwrap();
+        assert_eq!(t.emitted_entry, "probe");
+        assert_eq!(t.sizes_bindings, vec![0, 1, 2, 3]);
+        let line = |binding: u8| -> String {
+            t.msl
+                .lines()
+                .find(|l| l.contains(&format!("[[buffer({binding})]]")))
+                .unwrap_or_else(|| panic!("no parameter at buffer {binding}:\n{}", t.msl))
+                .trim()
+                .to_string()
+        };
+        assert_eq!(line(0), ", device const uint* params [[buffer(0)]]");
+        assert_eq!(line(1), ", device const metal::float2* pairs [[buffer(1)]]");
+        assert_eq!(line(2), ", device uint* out [[buffer(2)]]");
+        assert_eq!(line(3), ", device const float* xs [[buffer(3)]]");
+        assert!(
+            !t.msl.contains("type_"),
+            "recorded typedef aliases must not survive:\n{}",
+            t.msl
+        );
     }
 
     /// naga renames MSL-reserved entry-point names: `main` is forbidden
