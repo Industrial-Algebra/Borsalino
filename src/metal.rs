@@ -122,10 +122,6 @@ fn drop_pipeline(raw: *mut c_void) {
 
 // ── MSL post-processing ──────────────────────────────────────────
 
-/// Post-process naga-generated MSL to fix Metal 3 compatibility.
-/// Naga emits `device type_N const&` / `device type_N&` (references to
-/// fixed-size arrays), but Metal 3's pipeline creation crashes with this
-/// syntax. Converts to pointer syntax and strips unused structs.
 /// First-line marker embedded in cached MSL carrying the buffer-sizes
 /// layout (`// borsalino:sizes 0,1,2` — binding numbers in module
 /// declaration order). Compilation caches without it are pre-header and
@@ -237,14 +233,35 @@ fn sizes_buffer_bindings(module: &naga::Module) -> Vec<u32> {
         .collect()
 }
 
+/// Post-process naga-generated MSL into pointer-syntax parameters.
+///
+/// naga emits each runtime-sized storage array as a `typedef <T>
+/// type_N[1];` alias used as `device type_N const& name` /
+/// `device type_N& name`. This rewrites those parameters to
+/// `device const <T>* name` / `device <T>* name`, carrying naga's own
+/// element-type name from the typedef; an alias with no recorded typedef
+/// is left exactly as emitted. It also normalises `metal::uint3` to
+/// `uint3` and drops empty structs.
+///
+/// The rewrite exists because the reference-to-array form was reported to
+/// crash pipeline creation on Metal 3. It must never change a binding's
+/// type: rewriting every array to `float*` made `array<u32>` bindings
+/// read back as `0u` (Metal verification 2026-12, Finding 1).
 fn naga_msl_fixup(msl: &str) -> String {
+    // Element type of each runtime-array alias: `typedef uint type_2[1];`
+    // → `type_2` → `uint`.
+    let element_types: std::collections::HashMap<&str, &str> = msl
+        .lines()
+        .filter_map(|line| array_typedef(line.trim()))
+        .collect();
+
     let mut out = String::with_capacity(msl.len());
 
     for line in msl.lines() {
         let trimmed = line.trim();
 
-        // Skip `typedef float type_N[1];` lines
-        if trimmed.starts_with("typedef ") && trimmed.contains("type_") && trimmed.ends_with("];") {
+        // Drop each recorded alias's typedef line
+        if array_typedef(trimmed).is_some() {
             continue;
         }
 
@@ -264,15 +281,15 @@ fn naga_msl_fixup(msl: &str) -> String {
         // Fix `metal::uint3` → `uint3`
         let line = line.replace("metal::uint3", "uint3");
 
-        // Fix `device type_N const& name` → `device const float* name`
-        if let Some(fixed) = fix_device_line(&line, false) {
+        // Fix `device type_N const& name` → `device const <T>* name`
+        if let Some(fixed) = fix_device_line(&line, false, &element_types) {
             out.push_str(&fixed);
             out.push('\n');
             continue;
         }
 
-        // Fix `device type_N& name` → `device float* name`
-        if let Some(fixed) = fix_device_line(&line, true) {
+        // Fix `device type_N& name` → `device <T>* name`
+        if let Some(fixed) = fix_device_line(&line, true, &element_types) {
             out.push_str(&fixed);
             out.push('\n');
             continue;
@@ -285,7 +302,11 @@ fn naga_msl_fixup(msl: &str) -> String {
     out
 }
 
-fn fix_device_line(line: &str, mutable: bool) -> Option<String> {
+fn fix_device_line(
+    line: &str,
+    mutable: bool,
+    element_types: &std::collections::HashMap<&str, &str>,
+) -> Option<String> {
     let type_start = line.find("device type_")?;
     let after_device = &line[type_start..];
 
@@ -298,6 +319,10 @@ fn fix_device_line(line: &str, mutable: bool) -> Option<String> {
         return None; // Const pass: skip lines without const&
     }
 
+    // The alias sits between `device ` and ` const&` / `&`.
+    let alias = identifier(&after_device["device ".len()..]);
+    let element = element_types.get(alias)?; // unrecorded: leave as emitted
+
     let idx_after_type = after_device.find('&')? + 1;
     let rest = after_device[idx_after_type..].trim_start();
     let name_end = rest
@@ -306,12 +331,29 @@ fn fix_device_line(line: &str, mutable: bool) -> Option<String> {
     let name = &rest[..name_end];
     let suffix = &rest[name_end..];
     let prefix = if mutable {
-        "device float* "
+        format!("device {element}* ")
     } else {
-        "device const float* "
+        format!("device const {element}* ")
     };
     let before = &line[..type_start];
     Some(format!("{before}{prefix}{name}{suffix}"))
+}
+
+/// `typedef <T> type_N[1];` → `Some((type_N, T))`. Anything else is
+/// `None` — in particular a fixed-size alias (`[2];`), which naga does
+/// not use for bindings and this fix-up must not touch.
+fn array_typedef(line: &str) -> Option<(&str, &str)> {
+    let rest = line.strip_prefix("typedef ")?.strip_suffix("[1];")?;
+    let (element, alias) = rest.rsplit_once(' ')?;
+    Some((alias, element))
+}
+
+/// Leading identifier of `s` (ASCII alphanumerics and `_`).
+fn identifier(s: &str) -> &str {
+    let end = s
+        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .unwrap_or(s.len());
+    &s[..end]
 }
 
 // ═══════════════════════════════════════════════════════════════════
