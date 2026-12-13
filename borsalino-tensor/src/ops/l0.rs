@@ -146,6 +146,61 @@ impl TensorOp for BroadcastDiv {
     const SHAPE_RULE: ShapeRule = ShapeRule::Broadcast;
 }
 
+/// A view: the same elements, a caller-declared shape.
+///
+/// `values [any]` + `dims [R]` -> the dims' values as the output shape,
+/// with the element count preserved exactly — a reshape is a view, not a
+/// resize. This is the ONE op whose output shape is **runtime data** (the
+/// dims port's values) rather than a shape-rules inference: the
+/// shape-level check ([`ShapeRule::Reshape`]) validates the ports and
+/// that the dims port is rank 1, and the **count-preservation check runs
+/// where the data is** — the executable's gate and the typed door's
+/// `reshape` (T4a). The element count and the values pass through
+/// unchanged; the output SHAPE is the caller's declaration and is never
+/// inferred.
+///
+/// No kernel exists and none is needed: on the GPU typed door the
+/// tensor's shape is metadata beside the buffer, so a reshape moves no
+/// bytes and dispatches nothing (the composed embedding path's
+/// `[S, H] <-> [B, heads, S, D]` transitions, T4). The CPU executable is
+/// a bit-exact copy — the identity semantics that make the oracle
+/// comparison trivial, and the finiteness gate travels with it as for
+/// [`Copy`](struct@Copy).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Reshape;
+
+impl TensorOp for Reshape {
+    const NAME: &'static str = "reshape";
+    const LEVEL: OpLevel = OpLevel::L0;
+    const INPUTS: &'static [PortSpec] = &[PortSpec::f32(), PortSpec::indices()];
+    const OUTPUT: PortSpec = PortSpec::f32();
+    const DETERMINISM: DeterminismClass = DeterminismClass::BitExact;
+    const SHAPE_RULE: ShapeRule = ShapeRule::Reshape;
+
+    /// The custom port gate (the `Cast` tradition): the port FORMS
+    /// (arity + dtypes) plus the dims port's rank-1 requirement —
+    /// WITHOUT the shape rule's inference, which for this op refuses
+    /// (the output shape is the dims' VALUES, runtime data a
+    /// shape-only gate cannot see).
+    ///
+    /// # Errors
+    ///
+    /// [`TensorError::RankMismatch`] when the dims port is not rank
+    /// 1, on top of whatever the port-form check rejects.
+    fn check_inputs(inputs: &[TensorLayout]) -> Result<(), TensorError> {
+        crate::op::check_port_forms::<Self>(inputs)?;
+        if inputs[1].shape().rank() != 1 {
+            return Err(TensorError::RankMismatch {
+                op: Self::NAME,
+                port: 1,
+                expected: "rank 1",
+                got: inputs[1].shape().rank(),
+            });
+        }
+        Ok(())
+    }
+}
+
 /// Embedding-table row lookup.
 ///
 /// `table [V,D]` + `indices [N]` -> `[N,D]`: output row `n` is table row

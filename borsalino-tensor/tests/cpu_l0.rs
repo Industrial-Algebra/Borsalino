@@ -13,8 +13,8 @@ mod common;
 use borsalino_tensor::dtype::Dtype;
 use borsalino_tensor::error::TensorError;
 use borsalino_tensor::exec::{Executable, View};
-use borsalino_tensor::ops::l0::{Add, BroadcastDiv, Copy, Gather, Mul};
-use common::{SENTINEL, bits, f32_layout, layout, shape, u32_layout, view};
+use borsalino_tensor::ops::l0::{Add, BroadcastDiv, Copy, Gather, Mul, Reshape};
+use common::{SENTINEL, bits, f32_layout, layout, shape, u32_layout, u32_view, view};
 
 #[test]
 fn copy_is_bit_exact_through_a_boundary_offset_window() {
@@ -440,6 +440,120 @@ fn single_element_shapes_work_for_every_l0_op() {
     Gather::execute((view(&table, &[9.0]), View::new(&index, &[0])), &mut output)
         .expect("1x1 gather");
     assert_eq!(bits(&output), bits(&[9.0]));
+}
+
+// ── Reshape (T4a) — the view op ─────────────────────────────────────────
+//
+// The one op whose output shape is runtime DATA (the dims port's values,
+// not a shape-rules inference): a view that preserves the element count
+// exactly, moves no data, and carries bit-exact identity semantics.
+
+#[test]
+fn reshape_is_a_bit_exact_view() {
+    // [2,3] -> [3,2]: the same six elements, a new layout. -0.0 and
+    // f32::MIN survive verbatim (identity, not value-normalized).
+    let values = [1.0, -0.0, f32::MIN, 3.5, -7.25, 0.0];
+    let operand = f32_layout(&[2, 3]);
+    let dims = u32_layout(&[2]);
+    let mut output = [SENTINEL; 6];
+
+    Reshape::execute(
+        (view(&operand, &values), u32_view(&dims, &[3, 2])),
+        &mut output,
+    )
+    .expect("reshape preserves the count");
+
+    assert_eq!(bits(&output), bits(&values));
+}
+
+#[test]
+fn reshape_supports_rank_promotion_and_demotion_including_scalar() {
+    // [1,1] -> [] (rank 0, count 1) and back — the scalar form round-trips.
+    let values = [f32::MIN];
+    let operand = f32_layout(&[1, 1]);
+    let mut scalar: [f32; 1] = [SENTINEL];
+    Reshape::execute(
+        (view(&operand, &values), u32_view(&u32_layout(&[0]), &[])),
+        &mut scalar,
+    )
+    .expect("rank 0 target");
+    assert_eq!(bits(&scalar), bits(&values));
+
+    let scalar_layout = f32_layout(&[]);
+    let mut back: [f32; 1] = [SENTINEL];
+    Reshape::execute(
+        (
+            view(&scalar_layout, &values),
+            u32_view(&u32_layout(&[1]), &[1]),
+        ),
+        &mut back,
+    )
+    .expect("rank promotion from scalar");
+    assert_eq!(bits(&back), bits(&values));
+}
+
+#[test]
+fn reshape_empty_to_empty_writes_nothing() {
+    let operand = f32_layout(&[0, 4]);
+    let dims = u32_layout(&[1]);
+    let mut output: [f32; 0] = [];
+    Reshape::execute((view(&operand, &[]), u32_view(&dims, &[0])), &mut output)
+        .expect("an empty view is legal");
+}
+
+#[test]
+fn reshape_rejects_a_count_mismatch_untouched() {
+    // 6 elements cannot become [4]: the view is not a resize, and the
+    // rejection fires before any write.
+    let values = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
+    let operand = f32_layout(&[2, 3]);
+    let dims = u32_layout(&[1]);
+    let mut output = [SENTINEL; 4];
+
+    match Reshape::execute(
+        (view(&operand, &values), u32_view(&dims, &[4])),
+        &mut output,
+    ) {
+        Err(TensorError::ReshapeCountMismatch { op, expected, got }) => {
+            assert_eq!((op, expected, got.as_slice()), ("reshape", 6, &[4][..]));
+        }
+        other => panic!("expected ReshapeCountMismatch, got {other:?}"),
+    }
+    assert_eq!(bits(&output), bits(&[SENTINEL; 4]));
+}
+
+#[test]
+fn reshape_rejects_a_non_rank_1_dims_port() {
+    let values = [1.0];
+    let operand = f32_layout(&[1]);
+    let dims = u32_layout(&[1, 1]);
+    let mut output = [SENTINEL; 1];
+    match Reshape::execute(
+        (view(&operand, &values), u32_view(&dims, &[1, 1])),
+        &mut output,
+    ) {
+        Err(TensorError::RankMismatch { op, port, .. }) => {
+            assert_eq!((op, port), ("reshape", 1));
+        }
+        other => panic!("expected RankMismatch, got {other:?}"),
+    }
+}
+
+#[test]
+fn reshape_rejects_a_non_finite_operand_like_copy() {
+    // The identity op carries the same finiteness gate as `copy`: NaN
+    // never crosses a contract boundary silently.
+    let values = [f32::NAN];
+    let operand = f32_layout(&[1]);
+    let dims = u32_layout(&[1]);
+    let mut output = [SENTINEL; 1];
+    match Reshape::execute(
+        (view(&operand, &values), u32_view(&dims, &[1])),
+        &mut output,
+    ) {
+        Err(TensorError::NonFiniteInput { op, .. }) => assert_eq!(op, "reshape"),
+        other => panic!("expected NonFinite, got {other:?}"),
+    }
 }
 
 #[test]

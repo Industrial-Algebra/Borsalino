@@ -765,6 +765,9 @@ fn error_taxonomy_is_exhaustive() {
             TensorError::IndexOutOfRange { .. } => "index_out_of_range",
             TensorError::EmptyReduction { .. } => "empty_reduction",
             TensorError::InvalidMask { .. } => "invalid_mask",
+            TensorError::ReshapeCountMismatch { .. } => "reshape_count_mismatch",
+            TensorError::InvalidPathConfig { .. } => "invalid_path_config",
+            TensorError::ReshapeOutputIsData { .. } => "reshape_output_is_data",
         }
     }
 
@@ -868,6 +871,21 @@ fn error_taxonomy_is_exhaustive() {
             rows: 4,
         },
         TensorError::EmptyReduction { op: "max" },
+        // T4a: a view preserves the element count exactly.
+        TensorError::ReshapeCountMismatch {
+            op: "reshape",
+            expected: 6,
+            got: vec![4],
+        },
+        // T4a r1: the public-field encoder fails through the typed
+        // door, never a division panic.
+        TensorError::InvalidPathConfig {
+            op: "sentence_encoder",
+            message: "word_rows is zero".to_string(),
+        },
+        // T4a r1: the one op whose output shape is runtime data —
+        // inference refuses rather than fabricating.
+        TensorError::ReshapeOutputIsData { op: "reshape" },
         // T3b: the mask contract rejects partial weights.
         TensorError::InvalidMask {
             op: "attention",
@@ -902,6 +920,9 @@ fn error_taxonomy_is_exhaustive() {
             "non_finite_input",
             "index_out_of_range",
             "empty_reduction",
+            "reshape_count_mismatch",
+            "invalid_path_config",
+            "reshape_output_is_data",
             "invalid_mask",
         ]
     );

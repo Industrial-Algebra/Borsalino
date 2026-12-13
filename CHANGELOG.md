@@ -4,6 +4,89 @@ All notable changes to Borsalino are documented in this file.
 
 ## [Unreleased]
 
+### Added (borsalino-tensor) — T4a: the golden embedding path
+
+- `path::SentenceEncoder` — the composed sentence-embedding path
+  (handover §5) over ONE real BERT encoder layer + attention-masked
+  mean pooling + L2 normalization: two twins running the SAME op
+  sequence (the CPU twin through the `Executable` references — the
+  oracle; the GPU twin through the typed door with the fused
+  attention and the real `reshape` view transitions).
+- The golden fixtures (`tests/fixtures/golden_minilm_path/`): the
+  verbatim published MiniLM-L6-H384 layer-0 weights (word table
+  pruned to the corpus vocabulary — verbatim rows, 142 of 30522),
+  the corpus SHARED with Katakuri's tokenizer golden vectors (26
+  singles + 3 padded batch rows — both halves of the
+  sentence-embedding story prove against the same corpus), and
+  expected outputs from a numpy f32 reference implementing the
+  contract semantics (select-MIN masking, q-pre-scale, tanh gelu,
+  biased-variance LayerNorm eps 1e-12). The erf-vs-tanh gelu
+  deviation vs the published model's exact forward pass is measured
+  and recorded (max_abs 7.25e-5) for a future gelu_erf op.
+- The head split: `[S, H] -> [heads, S, D]` as `transpose ->
+  reshape -> transpose_last2` — a REAL permutation, discovered the
+  hard way (a flat `[S, H]` re-viewed as `[1, heads, S, D]`
+  scrambles tokens and heads; the bug measured 4.4e-1 before the
+  fix and is the golden suite's headline catch).
+- Measured (5080/Vulkan, 29 cases): CPU twin vs numpy fixture
+  5.3e-7 vector-rel (bound 1e-5); GPU twin vs fixture 5.155e-7
+  (bound 1e-5); GPU twin vs CPU twin 3.106e-7 (bound 1e-5); GPU
+  determinism bit-identical across repeat runs.
+- 5 path mutations killed with observed failures: the split and
+  merge permutations dropped (0.696/0.594 — the scrambling
+  signature), the FFN residual dropped, gelu replaced by identity,
+  and the L2 normalization removed.
+- r1 #83 fixes (1 P1, 3 P2): the encoder's public fields are
+  validated BEFORE any dimension arithmetic on both doors
+  (SentenceEncoder::validate — a zero row count, an empty table, an
+  indivisible width, a malformed pair now fail through
+  InvalidPathConfig, never a division panic; width/pos_rows are
+  crate-private, valid only post-validate; the reviewer's three
+  reproducers pinned as malformed-config tests). The golden
+  comparison helpers reject corrupt outputs loudly (unequal/empty
+  lengths, non-finite components, an all-zero reference — NaN
+  metrics previously vanished through f64::max; helper regressions
+  pinned for NaN, truncated, and empty). The reshape rule's
+  inference now REFUSES with ReshapeOutputIsData instead of
+  fabricating a placeholder shape (the generic check had rejected a
+  valid [2,3] -> [3,2] via the fabricated inference; check is now
+  count-based for the rule, check_inputs is a custom port-forms +
+  rank gate, and the refusal + count-check are pinned). The fixture
+  inputs are pinned: model revision + SHA-256 digests of both source
+  files in the index provenance and the README, with fail-closed
+  regeneration (mismatch refuses; --allow-drift for deliberate
+  changes that update PINNED in the same commit) and the stack
+  identity recorded (numpy 2.5.5 — byte-identical regeneration is
+  stack-verified; other BLAS may shift within rounding).
+- r2 #83 fixes (1 P1, 1 P2): the reshape rule's count-based check
+  now validates ARITY and the dims port's rank BEFORE comparing
+  counts (it bypassed `infer` — which refuses for this rule — so it
+  also bypassed the arity check: empty inputs panicked at
+  `inputs[0]`, and a rank-2 dims port silently passed the count
+  comparison; both pinned). max_abs asserts component finiteness
+  BEFORE the fold — `f64::max(0.0, NaN) == 0.0`, so a NaN difference
+  folded away and the metric returned a passing 0.0 (the r1 fix's
+  assert-after-the-fold could never fire; the regression is pinned).
+- r2 #83, the INTERMITTENT the repeated suite runs exposed (a real
+  kernel fix): the fused attention's pass-3 j=0 peel — `fma(p0, v,
+  0.0)` with a LITERAL zero addend — intermittently compiled to a
+  bare multiply (observed: per-process-stable, ~30-40% of
+  full-suite runs, reproducible only after prior tests; identical
+  SPIR-V byte-for-byte across processes — the fold happens in the
+  driver's SPIR-V-to-SASS compilation, an illegal rewrite per
+  SPIR-V signed-zero semantics whose only visible damage is the
+  -0.0 product corner, invisible to positive values). The kernel now
+  ZERO-INITIALIZES the row and accumulates from j = 0 through the
+  read-modify-write form — the first term's addend is the STORED
+  0.0, a runtime load no compiler can fold, matching the composed
+  path's `acc = 0.0` bit-for-bit. Verified: 20/20 clean full-suite
+  runs post-fix (pre-fix ~35% failing); the pass-3 order-reversal
+  and mask-drop mutations still kill; the zero-init drop is an
+  observed non-kill on this stack (fresh device pages read as zero —
+  the buffer's content is non-contractual; the zero-init is
+  correctness by construction, documented in the kernel).
+
+
 ### Added — the fused 4-D attention kernel (borsalino-tensor T3c)
 
 - `GpuTensor::attention_fused` + the harness `execute_attention`:

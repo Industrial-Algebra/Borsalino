@@ -29,7 +29,9 @@ use crate::layout::{Shape, TensorLayout};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OpLevel {
     /// Elementwise and buffer ops: copy, cast, add, mul, broadcast_div,
-    /// gather.
+    /// gather, reshape (T4a — the view op: no kernel, no data movement;
+    /// the composed embedding path's `[S, H] <-> [B, heads, S, D]`
+    /// transitions).
     L0,
     /// Reductions: sum, attention-masked mean, rowwise L2 norm, max.
     ///
@@ -185,6 +187,23 @@ pub enum ShapeRule {
     /// `V [B,H,S,D]` + mask `[B,S]` -> `[B,H,S,D]` (the self-attention
     /// shape; the mask is the tokenizer's 0/1 form).
     Attention,
+    /// A view with a caller-declared shape (T4a): values `[any]` +
+    /// dims `[R]` (rank 1; the VALUES are the target dims, runtime
+    /// data) -> the dims' values as the output shape, element count
+    /// preserved exactly.
+    ///
+    /// The ONE rule whose output shape is data rather than an
+    /// inference. [`infer`](Self::infer) validates the dims port's
+    /// rank and then REFUSES with
+    /// [`ReshapeOutputIsData`](TensorError::ReshapeOutputIsData) — no
+    /// fabricated shape (T4a r1 P2: a placeholder return made the
+    /// generic check reject a valid `[2,3] -> [3,2]` reshape and
+    /// could have validated a wrong one). The sound generic gate for
+    /// a declared output is [`check`](Self::check), which for this
+    /// rule compares element COUNTS; the true output shape is the
+    /// dims' values, validated with the data by the CPU executable
+    /// and the typed door's `reshape`.
+    Reshape,
 }
 
 impl ShapeRule {
@@ -204,6 +223,7 @@ impl ShapeRule {
             | ShapeRule::BatchedMatMul => 2,
             ShapeRule::LayerNorm => 3,
             ShapeRule::Attention => 4,
+            ShapeRule::Reshape => 2,
         }
     }
 
@@ -235,6 +255,22 @@ impl ShapeRule {
             ShapeRule::LayerNorm => layer_norm(op, inputs[0], inputs[1], inputs[2]),
             ShapeRule::TransposeLast2 => transpose_last2(op, inputs[0]),
             ShapeRule::Attention => attention(op, inputs),
+            ShapeRule::Reshape => {
+                if inputs[1].rank() != 1 {
+                    return Err(TensorError::RankMismatch {
+                        op,
+                        port: 1,
+                        expected: "rank 1",
+                        got: inputs[1].rank(),
+                    });
+                }
+                // The output shape is the dims port's VALUES — runtime
+                // data this shape-only inference cannot see. Refuse
+                // rather than fabricate (T4a r1 P2): the executable
+                // and the typed door are the shape authorities, and
+                // `check` below validates a declared output by COUNT.
+                Err(TensorError::ReshapeOutputIsData { op })
+            }
         }
     }
 
@@ -251,6 +287,39 @@ impl ShapeRule {
         inputs: &[&Shape],
         output: &Shape,
     ) -> Result<(), TensorError> {
+        if self == ShapeRule::Reshape {
+            // The sound declared-output gate for the one data-shaped
+            // rule: a view preserves the element count exactly, so
+            // the declared output is valid iff its COUNT matches the
+            // operand's. The rule bypasses `infer` (which refuses for
+            // this rule), so it validates what `infer` would have:
+            // ARITY and the dims port's rank-1 form — the r2 #83 P1
+            // was an empty-inputs panic (inputs[0] before any check)
+            // and a rank-2 dims port silently passing.
+            if inputs.len() != self.arity() {
+                return Err(TensorError::ArityMismatch {
+                    op,
+                    expected: self.arity(),
+                    got: inputs.len(),
+                });
+            }
+            if inputs[1].rank() != 1 {
+                return Err(TensorError::RankMismatch {
+                    op,
+                    port: 1,
+                    expected: "rank 1",
+                    got: inputs[1].rank(),
+                });
+            }
+            if output.element_count() == inputs[0].element_count() {
+                return Ok(());
+            }
+            return Err(TensorError::ReshapeCountMismatch {
+                op,
+                expected: inputs[0].element_count(),
+                got: output.dims().to_vec(),
+            });
+        }
         let inferred = self.infer(op, inputs)?;
         if inferred == *output {
             Ok(())
@@ -322,7 +391,7 @@ pub trait TensorOp {
 ///
 /// [`TensorError::ArityMismatch`], [`TensorError::DtypeMismatch`], or
 /// whatever the op's [`ShapeRule`] rejects.
-pub(crate) fn check_ports<O: TensorOp + ?Sized>(
+pub(crate) fn check_port_forms<O: TensorOp + ?Sized>(
     inputs: &[TensorLayout],
 ) -> Result<(), TensorError> {
     if inputs.len() != O::INPUTS.len() {
@@ -342,6 +411,15 @@ pub(crate) fn check_ports<O: TensorOp + ?Sized>(
             });
         }
     }
+    Ok(())
+}
+
+/// The full port gate: forms, then the shape rule's inference (whose
+/// output the gate only proves valid, never uses).
+pub(crate) fn check_ports<O: TensorOp + ?Sized>(
+    inputs: &[TensorLayout],
+) -> Result<(), TensorError> {
+    check_port_forms::<O>(inputs)?;
     let shapes: Vec<&Shape> = inputs.iter().map(TensorLayout::shape).collect();
     O::SHAPE_RULE.infer(O::NAME, &shapes).map(|_| ())
 }
