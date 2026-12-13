@@ -36,6 +36,28 @@ All notable changes to Borsalino are documented in this file.
   merge permutations dropped (0.696/0.594 — the scrambling
   signature), the FFN residual dropped, gelu replaced by identity,
   and the L2 normalization removed.
+- r1 #83 fixes (1 P1, 3 P2): the encoder's public fields are
+  validated BEFORE any dimension arithmetic on both doors
+  (SentenceEncoder::validate — a zero row count, an empty table, an
+  indivisible width, a malformed pair now fail through
+  InvalidPathConfig, never a division panic; width/pos_rows are
+  crate-private, valid only post-validate; the reviewer's three
+  reproducers pinned as malformed-config tests). The golden
+  comparison helpers reject corrupt outputs loudly (unequal/empty
+  lengths, non-finite components, an all-zero reference — NaN
+  metrics previously vanished through f64::max; helper regressions
+  pinned for NaN, truncated, and empty). The reshape rule's
+  inference now REFUSES with ReshapeOutputIsData instead of
+  fabricating a placeholder shape (the generic check had rejected a
+  valid [2,3] -> [3,2] via the fabricated inference; check is now
+  count-based for the rule, check_inputs is a custom port-forms +
+  rank gate, and the refusal + count-check are pinned). The fixture
+  inputs are pinned: model revision + SHA-256 digests of both source
+  files in the index provenance and the README, with fail-closed
+  regeneration (mismatch refuses; --allow-drift for deliberate
+  changes that update PINNED in the same commit) and the stack
+  identity recorded (numpy 2.5.5 — byte-identical regeneration is
+  stack-verified; other BLAS may shift within rounding).
 
 
 ### Added — the fused 4-D attention kernel (borsalino-tensor T3c)

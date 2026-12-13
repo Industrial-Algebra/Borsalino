@@ -176,6 +176,29 @@ impl TensorOp for Reshape {
     const OUTPUT: PortSpec = PortSpec::f32();
     const DETERMINISM: DeterminismClass = DeterminismClass::BitExact;
     const SHAPE_RULE: ShapeRule = ShapeRule::Reshape;
+
+    /// The custom port gate (the `Cast` tradition): the port FORMS
+    /// (arity + dtypes) plus the dims port's rank-1 requirement —
+    /// WITHOUT the shape rule's inference, which for this op refuses
+    /// (the output shape is the dims' VALUES, runtime data a
+    /// shape-only gate cannot see).
+    ///
+    /// # Errors
+    ///
+    /// [`TensorError::RankMismatch`] when the dims port is not rank
+    /// 1, on top of whatever the port-form check rejects.
+    fn check_inputs(inputs: &[TensorLayout]) -> Result<(), TensorError> {
+        crate::op::check_port_forms::<Self>(inputs)?;
+        if inputs[1].shape().rank() != 1 {
+            return Err(TensorError::RankMismatch {
+                op: Self::NAME,
+                port: 1,
+                expected: "rank 1",
+                got: inputs[1].shape().rank(),
+            });
+        }
+        Ok(())
+    }
 }
 
 /// Embedding-table row lookup.

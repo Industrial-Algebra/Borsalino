@@ -18,8 +18,13 @@ reference stack implementing **our contract semantics**.
 ## Provenance
 
 - **Model:** `sentence-transformers/all-MiniLM-L6-v2` (Apache-2.0),
-  `model.safetensors` from
-  `https://huggingface.co/sentence-transformers/all-MiniLM-L6-v2`.
+  `model.safetensors` at the pinned revision
+  `1110a243fdf4706b3f48f1d95db1a4f5529b4d41` — the immutable fetch:
+  `https://huggingface.co/sentence-transformers/all-MiniLM-L6-v2/resolve/1110a243fdf4706b3f48f1d95db1a4f5529b4d41/model.safetensors`
+  (SHA-256
+  `53aa51172d142c89d9012cce15ae4d6cc0ca6895895114379cacb4fab128d9db`;
+  the corpus file is pinned by SHA-256
+  `4e29ebcf21cbba9319a391d2f986abe815bd4acf1efc8b0fbe17d8de7303625f`).
   Layer-0 + the embedding subset, values VERBATIM: the word table is
   pruned to the corpus vocabulary (142 of 30522 rows — verbatim rows,
   gathered; the remap is in each entry's `ids`), positions are the
@@ -58,13 +63,32 @@ Two deliberate ones, both the CONTRACT's choice:
 ## Regeneration (only if the corpus or the path contract changes —
 committed outputs are the contract)
 
+Regeneration is **fail-closed** against the pinned input digests (the
+`PINNED` table at the top of `generate.py`): the script hashes the
+model and corpus files it is given and refuses on a mismatch. A
+deliberate input change passes `--allow-drift` and updates `PINNED` in
+the same commit as the regenerated outputs.
+
 ```sh
+# the inputs are verified against the pins; a mismatch refuses:
 /path/to/venv/bin/python generate.py <model.safetensors> \
     <Katakuri>/tests/fixtures/golden_minilm.json .
+
+# deliberate regeneration (update PINNED in the same commit):
+/path/to/venv/bin/python generate.py <model.safetensors> \
+    <Katakuri>/tests/fixtures/golden_minilm.json . --allow-drift
 ```
 
 numpy is the only dependency. The script is deterministic (no RNG);
 the model file is downloaded, never committed.
+
+**Stack identity:** the expected outputs were computed with numpy
+2.5.5 (the version is in the index provenance). Byte-identical
+regeneration is stack-verified on that exact numpy/BLAS; a different
+BLAS may shift values within rounding (the comparison contract is the
+1e-5 bound, not byte identity). A deliberate regeneration on another
+stack updates the fixture consciously — exactly what the pins are
+for.
 
 ## The measured seam table (the golden tests' bounds)
 

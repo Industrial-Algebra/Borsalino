@@ -81,11 +81,17 @@ impl Executable for Reshape {
         (values, dims): (View<'_, f32>, View<'_, u32>),
         output: &mut [f32],
     ) -> Result<(), TensorError> {
-        // The custom gate order (the module docs' sequence, with the
-        // count check in the data-owning position): ports (including the
-        // rank-1 dims requirement) -> spans -> the declared shape's
-        // count -> output length -> finiteness -> identity copy.
-        validate::<Self>(&[values.layout, dims.layout])?;
+        // The gate order (the module docs' sequence, with the count
+        // check in the data-owning position): the CUSTOM port gate —
+        // forms + the rank-1 dims requirement, NOT `validate` (the
+        // rule's inference refuses for this op: the output shape is
+        // the dims' VALUES, runtime data) -> spans -> the declared
+        // shape's count -> output length -> finiteness -> identity
+        // copy.
+        <crate::ops::l0::Reshape as crate::op::TensorOp>::check_inputs(&[
+            values.layout.clone(),
+            dims.layout.clone(),
+        ])?;
         check_span::<Self>(0, values.layout, values.data.len())?;
         check_span::<Self>(1, dims.layout, dims.data.len())?;
         let declared = Shape::new(dims.data)?;

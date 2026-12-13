@@ -334,6 +334,31 @@ pub enum TensorError {
         rows: u32,
     },
 
+    /// A composed-path configuration is dimensionally inconsistent
+    /// (T4a r1 P1): a zero row count / width / head count, a table
+    /// that is not an exact multiple of its rows, a width the heads do
+    /// not divide. The public-field encoder must fail through this
+    /// typed door, never a division panic.
+    #[error("path `{op}`: {message}")]
+    InvalidPathConfig {
+        /// The path's name.
+        op: &'static str,
+        /// The inconsistency, in words (each names the field).
+        message: String,
+    },
+
+    /// The op's output shape is runtime data (reshape's dims port
+    /// values), so [`infer_shape`](crate::op::TensorOp::infer_shape)
+    /// refuses rather than fabricating a shape (T4a r1 P2): declare
+    /// the output and check by element count.
+    #[error(
+        "op `{op}` output shape is runtime data (the dims port's values); declare it and check by count"
+    )]
+    ReshapeOutputIsData {
+        /// The op's contract name.
+        op: &'static str,
+    },
+
     /// A reshape's declared shape disagrees with the operand's element
     /// count — a view preserves the count exactly; it is not a resize.
     #[error("op `{op}` cannot reshape {expected} elements into {got:?}")]

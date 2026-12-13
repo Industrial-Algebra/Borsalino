@@ -193,14 +193,16 @@ pub enum ShapeRule {
     /// preserved exactly.
     ///
     /// The ONE rule whose output shape is data rather than an
-    /// inference: `infer` validates the dims port's rank and returns
-    /// the values operand's shape as a PLACEHOLDER the port gate
-    /// discards — the true output shape is the dims' values, and the
-    /// count-preservation gate runs where the data is (the CPU
-    /// executable and the typed door's `reshape`). Callers must never
-    /// trust [`TensorOp::infer_shape`](crate::op::TensorOp::infer_shape)
-    /// for this op; the executable and the typed method are the shape
-    /// authorities.
+    /// inference. [`infer`](Self::infer) validates the dims port's
+    /// rank and then REFUSES with
+    /// [`ReshapeOutputIsData`](TensorError::ReshapeOutputIsData) — no
+    /// fabricated shape (T4a r1 P2: a placeholder return made the
+    /// generic check reject a valid `[2,3] -> [3,2]` reshape and
+    /// could have validated a wrong one). The sound generic gate for
+    /// a declared output is [`check`](Self::check), which for this
+    /// rule compares element COUNTS; the true output shape is the
+    /// dims' values, validated with the data by the CPU executable
+    /// and the typed door's `reshape`.
     Reshape,
 }
 
@@ -262,10 +264,12 @@ impl ShapeRule {
                         got: inputs[1].rank(),
                     });
                 }
-                // The placeholder the port gate discards (see the
-                // variant docs); the dims' values are the real output
-                // shape, validated with the data.
-                Ok(inputs[0].clone())
+                // The output shape is the dims port's VALUES — runtime
+                // data this shape-only inference cannot see. Refuse
+                // rather than fabricate (T4a r1 P2): the executable
+                // and the typed door are the shape authorities, and
+                // `check` below validates a declared output by COUNT.
+                Err(TensorError::ReshapeOutputIsData { op })
             }
         }
     }
@@ -283,6 +287,23 @@ impl ShapeRule {
         inputs: &[&Shape],
         output: &Shape,
     ) -> Result<(), TensorError> {
+        if self == ShapeRule::Reshape {
+            // The sound declared-output gate for the one data-shaped
+            // rule: a view preserves the element count exactly, so
+            // the declared output is valid iff its COUNT matches the
+            // operand's (the dims port's rank is validated in
+            // `check_inputs` via the custom port gate). Comparing
+            // shapes would need the fabricated inference this rule
+            // now refuses.
+            if output.element_count() == inputs[0].element_count() {
+                return Ok(());
+            }
+            return Err(TensorError::ReshapeCountMismatch {
+                op,
+                expected: inputs[0].element_count(),
+                got: output.dims().to_vec(),
+            });
+        }
         let inferred = self.infer(op, inputs)?;
         if inferred == *output {
             Ok(())
@@ -354,7 +375,7 @@ pub trait TensorOp {
 ///
 /// [`TensorError::ArityMismatch`], [`TensorError::DtypeMismatch`], or
 /// whatever the op's [`ShapeRule`] rejects.
-pub(crate) fn check_ports<O: TensorOp + ?Sized>(
+pub(crate) fn check_port_forms<O: TensorOp + ?Sized>(
     inputs: &[TensorLayout],
 ) -> Result<(), TensorError> {
     if inputs.len() != O::INPUTS.len() {
@@ -374,6 +395,15 @@ pub(crate) fn check_ports<O: TensorOp + ?Sized>(
             });
         }
     }
+    Ok(())
+}
+
+/// The full port gate: forms, then the shape rule's inference (whose
+/// output the gate only proves valid, never uses).
+pub(crate) fn check_ports<O: TensorOp + ?Sized>(
+    inputs: &[TensorLayout],
+) -> Result<(), TensorError> {
+    check_port_forms::<O>(inputs)?;
     let shapes: Vec<&Shape> = inputs.iter().map(TensorLayout::shape).collect();
     O::SHAPE_RULE.infer(O::NAME, &shapes).map(|_| ())
 }

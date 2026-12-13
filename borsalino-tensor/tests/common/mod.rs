@@ -150,20 +150,44 @@ pub fn expected_bits(entry: &serde_json::Value, key: &str) -> Vec<f32> {
 /// Vector-relative error: ||got - want||_2 / ||want||_2 — the honest
 /// embedding metric (per-element relative is unstable near zero
 /// components).
+///
+/// Panics (deliberately — a test helper failing loudly) on the
+/// corrupt-output shapes that would otherwise vanish: unequal or
+/// empty lengths (a truncated tail is silently dropped by zip, an
+/// empty pair is NaN), non-finite components on either side (NaN
+/// metrics disappear through `f64::max`), or an all-zero `want`
+/// (NaN denominator). T4a r1 P2.
 pub fn vector_rel(got: &[f32], want: &[f32]) -> f64 {
+    assert!(!got.is_empty(), "empty comparison vector");
+    assert_eq!(got.len(), want.len(), "comparison lengths differ");
+    for (name, v) in [("got", got), ("want", want)] {
+        for (i, x) in v.iter().enumerate() {
+            assert!(x.is_finite(), "{name}[{i}] is non-finite ({x})");
+        }
+    }
     let mut num = 0.0_f64;
     let mut den = 0.0_f64;
     for (&g, &w) in got.iter().zip(want) {
         num += ((g - w) as f64) * ((g - w) as f64);
         den += (w as f64) * (w as f64);
     }
-    num.sqrt() / den.sqrt()
+    assert!(den > 0.0, "the reference vector is all zeros");
+    let rel = num.sqrt() / den.sqrt();
+    assert!(rel.is_finite(), "the metric is non-finite");
+    rel
 }
 
-/// The maximum absolute elementwise difference.
+/// The maximum absolute elementwise difference — the same hard
+/// assertions as [`vector_rel`] (non-finite differences must fail,
+/// not fold away).
 pub fn max_abs(got: &[f32], want: &[f32]) -> f64 {
-    got.iter()
+    assert!(!got.is_empty(), "empty comparison vector");
+    assert_eq!(got.len(), want.len(), "comparison lengths differ");
+    let m = got
+        .iter()
         .zip(want)
         .map(|(&g, &w)| ((g - w) as f64).abs())
-        .fold(0.0, f64::max)
+        .fold(0.0, f64::max);
+    assert!(m.is_finite(), "the metric is non-finite");
+    m
 }

@@ -254,15 +254,94 @@ pub struct SentenceEncoder {
 }
 
 impl SentenceEncoder {
-    /// The hidden width `H`, derived from the word table.
-    #[must_use]
-    pub fn width(&self) -> u32 {
+    /// Whether the configuration is dimensionally consistent — the
+    /// check both doors run BEFORE any dimension arithmetic (T4a r1
+    /// P1: the public fields are legal to mutate, so a zero row
+    /// count, an empty table, or an indivisible width must fail
+    /// through this typed door, never a division panic).
+    ///
+    /// The exactness claims: the word table is `[word_rows, H]`; the
+    /// position table is `[pos_rows, H]`; the token-type table is
+    /// `[2, H]` (the forward pass's fixed two-type vocabulary); `H`
+    /// is divisible by `heads`; every affine pair is `[H]`; the
+    /// square projections are `[H, H]`; the FFN pair is
+    /// `[I, H]`/`[H, I]` with matching `I` and biases.
+    ///
+    /// # Errors
+    ///
+    /// [`TensorError::InvalidPathConfig`] naming the inconsistent
+    /// field, one violation per call (first found).
+    pub fn validate(&self) -> Result<(), TensorError> {
+        let bad = |message: &str| {
+            Err::<(), TensorError>(TensorError::InvalidPathConfig {
+                op: "sentence_encoder",
+                message: message.to_string(),
+            })
+        };
+        let n = |v: &Vec<f32>| v.len() as u64;
+        if self.word_rows == 0 {
+            return bad("word_rows is zero");
+        }
+        if self.word.is_empty() {
+            return bad("word table is empty (width would be zero)");
+        }
+        if n(&self.word) % self.word_rows as u64 != 0 {
+            return bad("word.len() is not a multiple of word_rows");
+        }
+        let h = n(&self.word) / self.word_rows as u64;
+        if self.heads == 0 {
+            return bad("heads is zero");
+        }
+        if h % self.heads as u64 != 0 {
+            return bad("width is not divisible by heads");
+        }
+        if self.pos.is_empty() || n(&self.pos) % h != 0 {
+            return bad("pos is empty or not a multiple of the width");
+        }
+        if n(&self.token_type) != 2 * h {
+            return bad("token_type is not [2, width]");
+        }
+        for (field, pair) in [
+            ("embed_ln", &self.embed_ln),
+            ("attn_ln", &self.attn_ln),
+            ("out_ln", &self.out_ln),
+        ] {
+            if n(&pair.0) != h || n(&pair.1) != h {
+                return bad(&format!("{field} is not [width] x 2"));
+            }
+        }
+        for (field, pair) in [
+            ("query", &self.query),
+            ("key", &self.key),
+            ("value", &self.value),
+            ("attn_out", &self.attn_out),
+        ] {
+            if n(&pair.0) != h * h || n(&pair.1) != h {
+                return bad(&format!("{field} is not [width, width] + [width]"));
+            }
+        }
+        let i = n(&self.ffn_up.0) / h;
+        if i == 0 || n(&self.ffn_up.0) % h != 0 || n(&self.ffn_up.1) != i {
+            return bad("ffn_up is not [I, width] + [I]");
+        }
+        if n(&self.ffn_down.0) != i * h || n(&self.ffn_down.1) != h {
+            return bad("ffn_down is not [width, I] + [width]");
+        }
+        if !self.eps.is_finite() || self.eps < 0.0 {
+            return bad("eps is not a finite non-negative");
+        }
+        Ok(())
+    }
+
+    /// The hidden width `H` (crate-private: valid only after
+    /// [`validate`](Self::validate) — the doors call it first, so the
+    /// infallible arithmetic cannot divide by zero).
+    fn width(&self) -> u32 {
         (self.word.len() as u64 / self.word_rows as u64) as u32
     }
 
-    /// The position table's row count.
-    #[must_use]
-    pub fn pos_rows(&self) -> u32 {
+    /// The position table's row count (crate-private, as `width`).
+    fn pos_rows(&self) -> u32 {
         (self.pos.len() as u64 / self.width() as u64) as u32
     }
 
@@ -278,6 +357,7 @@ impl SentenceEncoder {
     /// that makes a NaN visible at the op boundary rather than
     /// silently poisoning the embedding).
     pub fn forward(&self, ids: &[u32], mask: &[f32]) -> Result<Vec<f32>, TensorError> {
+        self.validate()?;
         let h = self.width();
         let s = ids.len() as u32;
         let d = h / self.heads;
@@ -376,6 +456,7 @@ impl SentenceEncoder {
         ids: &[u32],
         mask: &[f32],
     ) -> Result<Vec<f32>, TensorError> {
+        self.validate()?;
         let h = self.width();
         let s = ids.len() as u32;
         let heads = self.heads;

@@ -18,6 +18,136 @@ use borsalino_tensor::error::TensorError;
 use common::{expected_bits, golden_encoder, load_fixture, max_abs, vector_rel};
 
 #[test]
+#[should_panic(expected = "non-finite")]
+fn golden_metrics_reject_a_nan_output() {
+    // T4a r1 P2: a NaN metric disappears through f64::max — the
+    // helper must fail loudly instead.
+    let _ = vector_rel(&[f32::NAN, 1.0], &[1.0, 1.0]);
+}
+
+#[test]
+#[should_panic(expected = "lengths differ")]
+fn golden_metrics_reject_a_truncated_output() {
+    // A missing tail is otherwise silently zipped away.
+    let _ = vector_rel(&[1.0], &[1.0, 1.0]);
+}
+
+#[test]
+#[should_panic(expected = "empty comparison vector")]
+fn golden_metrics_reject_an_empty_pair() {
+    // An empty comparison is NaN through 0/0 — rejected up front.
+    let _ = vector_rel(&[], &[]);
+}
+
+#[test]
+fn golden_metrics_accept_the_healthy_case() {
+    let rel = vector_rel(&[1.0, 2.0], &[1.0, 2.0]);
+    assert_eq!(rel, 0.0);
+}
+
+#[test]
+fn malformed_encoder_configurations_fail_typed_never_panic() -> Result<(), TensorError> {
+    // T4a r1 P1: the public fields are legal to mutate — a zero row
+    // count, an empty table, an indivisible width must fail through
+    // the typed door BEFORE any division. The reviewer's three
+    // reproducers (word_rows=0, heads=0, word.clear()) plus the
+    // exactness class.
+    let (blob, index) = load_fixture();
+    let base = golden_encoder(&blob, &index);
+    let s = base.validate();
+    assert!(s.is_ok(), "the fixture's own configuration is valid");
+
+    let mut enc = base.clone();
+    enc.word_rows = 0;
+    match enc.forward(&[0], &[1.0]) {
+        Err(TensorError::InvalidPathConfig { op, message }) => {
+            assert_eq!(op, "sentence_encoder");
+            assert!(message.contains("word_rows"), "{message}");
+        }
+        other => panic!("expected InvalidPathConfig, got {other:?}"),
+    }
+
+    let mut enc = base.clone();
+    enc.heads = 0;
+    match enc.forward(&[0], &[1.0]) {
+        Err(TensorError::InvalidPathConfig { message, .. }) => {
+            assert!(message.contains("heads"), "{message}");
+        }
+        other => panic!("expected InvalidPathConfig, got {other:?}"),
+    }
+
+    let mut enc = base.clone();
+    enc.word.clear();
+    match enc.forward(&[0], &[1.0]) {
+        Err(TensorError::InvalidPathConfig { message, .. }) => {
+            assert!(message.contains("word table"), "{message}");
+        }
+        other => panic!("expected InvalidPathConfig, got {other:?}"),
+    }
+
+    let mut enc = base.clone();
+    enc.heads = 7; // 384 % 7 != 0
+    match enc.forward(&[0], &[1.0]) {
+        Err(TensorError::InvalidPathConfig { message, .. }) => {
+            assert!(message.contains("divisible"), "{message}");
+        }
+        other => panic!("expected InvalidPathConfig, got {other:?}"),
+    }
+
+    let mut enc = base.clone();
+    enc.token_type.truncate(383); // not [2, H]
+    match enc.forward(&[0], &[1.0]) {
+        Err(TensorError::InvalidPathConfig { message, .. }) => {
+            assert!(message.contains("token_type"), "{message}");
+        }
+        other => panic!("expected InvalidPathConfig, got {other:?}"),
+    }
+
+    let mut enc = base.clone();
+    enc.eps = f32::NAN;
+    match enc.forward(&[0], &[1.0]) {
+        Err(TensorError::InvalidPathConfig { message, .. }) => {
+            assert!(message.contains("eps"), "{message}");
+        }
+        other => panic!("expected InvalidPathConfig, got {other:?}"),
+    }
+    Ok(())
+}
+
+#[test]
+fn reshape_inference_refuses_rather_than_fabricates() {
+    // T4a r1 P2: infer_shape on the one data-shaped rule must refuse
+    // with the dedicated error — the previous placeholder return made
+    // the generic check reject a VALID [2,3] -> [3,2] reshape and
+    // could have validated a wrong one.
+    use borsalino_tensor::layout::Shape;
+    use borsalino_tensor::op::TensorOp;
+    use borsalino_tensor::ops::l0::Reshape;
+
+    let a = Shape::new(&[2, 3]).expect("fixture");
+    let dims = Shape::new(&[2]).expect("fixture");
+    match Reshape::infer_shape(&[&a, &dims]) {
+        Err(TensorError::ReshapeOutputIsData { op }) => assert_eq!(op, "reshape"),
+        other => panic!("expected ReshapeOutputIsData, got {other:?}"),
+    }
+
+    // The sound generic declared-output gate: COUNT-based.
+    let out = Shape::new(&[3, 2]).expect("fixture");
+    assert!(
+        Reshape::SHAPE_RULE
+            .check("reshape", &[&a, &dims], &out)
+            .is_ok()
+    );
+    let wrong = Shape::new(&[2, 2]).expect("fixture");
+    match Reshape::SHAPE_RULE.check("reshape", &[&a, &dims], &wrong) {
+        Err(TensorError::ReshapeCountMismatch { expected, got, .. }) => {
+            assert_eq!((expected, got.as_slice()), (6, &[2, 2][..]));
+        }
+        other => panic!("expected ReshapeCountMismatch, got {other:?}"),
+    }
+}
+
+#[test]
 fn golden_embedding_path_cpu_twin_matches_the_reference() -> Result<(), TensorError> {
     let (blob, index) = load_fixture();
     let enc = golden_encoder(&blob, &index);

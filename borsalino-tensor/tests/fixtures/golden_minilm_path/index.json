@@ -3,6 +3,12 @@
  "provenance": {
   "model": "sentence-transformers/all-MiniLM-L6-v2",
   "source": "https://huggingface.co/sentence-transformers/all-MiniLM-L6-v2/resolve/main/model.safetensors",
+  "source_revision": "1110a243fdf4706b3f48f1d95db1a4f5529b4d41",
+  "source_immutable": "https://huggingface.co/sentence-transformers/all-MiniLM-L6-v2/resolve/1110a243fdf4706b3f48f1d95db1a4f5529b4d41/model.safetensors",
+  "model_sha256": "53aa51172d142c89d9012cce15ae4d6cc0ca6895895114379cacb4fab128d9db",
+  "corpus_path": "Katakuri/tests/fixtures/golden_minilm.json (sibling checkout)",
+  "corpus_sha256": "4e29ebcf21cbba9319a391d2f986abe815bd4acf1efc8b0fbe17d8de7303625f",
+  "numpy_version": "2.5.5",
   "license": "Apache-2.0",
   "weights": "layer-0 + embeddings subset, verbatim values; the word table pruned to the corpus vocabulary (verbatim rows, gathered); positions 0..max-S (verbatim rows)",
   "corpus": "Katakuri tests/fixtures/golden_minilm.json (singles + batch) \u2014 the shared tokenizer golden vectors",

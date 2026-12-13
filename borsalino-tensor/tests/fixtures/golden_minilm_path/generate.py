@@ -19,6 +19,7 @@ What it writes:
     (README.md is hand-written beside this script.)
 """
 
+import hashlib
 import json
 import struct
 import sys
@@ -28,6 +29,24 @@ import numpy as np
 
 F32 = np.float32
 MIN_F32 = np.float32(-3.4028234663852886e38)
+
+# The immutable inputs this fixture was generated from (T4a r1 P2:
+# regeneration verifies against these by default and fails closed;
+# a deliberate input change updates this table IN THE SAME COMMIT as
+# the regenerated outputs, via --allow-drift).
+PINNED = {
+    "model_revision": "1110a243fdf4706b3f48f1d95db1a4f5529b4d41",
+    "model_sha256": "53aa51172d142c89d9012cce15ae4d6cc0ca6895895114379cacb4fab128d9db",
+    "corpus_sha256": "4e29ebcf21cbba9319a391d2f986abe815bd4acf1efc8b0fbe17d8de7303625f",
+}
+
+
+def sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
 
 
 def read_safetensors(path):
@@ -180,8 +199,32 @@ def reference_path(w, ids, mask, gelu):
 
 
 def main():
-    model_path, golden_path, out_dir = sys.argv[1], sys.argv[2], Path(sys.argv[3])
+    args = [a for a in sys.argv[1:] if not a.startswith("--")]
+    flags = {a for a in sys.argv[1:] if a.startswith("--")}
+    model_path, golden_path, out_dir = args[0], args[1], Path(args[2])
     out_dir.mkdir(parents=True, exist_ok=True)
+
+    # Fail-closed regeneration: the inputs are verified against the
+    # pinned digests unless --allow-drift is passed for a deliberate
+    # change (which must update PINNED in the same commit).
+    model_sha = sha256_file(model_path)
+    corpus_sha = sha256_file(golden_path)
+    drift = {
+        "model_sha256": (model_sha, PINNED["model_sha256"]),
+        "corpus_sha256": (corpus_sha, PINNED["corpus_sha256"]),
+    }
+    mismatches = [k for k, (got, want) in drift.items() if got != want]
+    if mismatches and "--allow-drift" not in flags:
+        for k in mismatches:
+            got, want = drift[k]
+            print(f"input {k}: {got}\n  pinned: {want}", file=sys.stderr)
+        print(
+            "refusing: the inputs differ from the pinned digests; pass"
+            " --allow-drift for a deliberate change (update PINNED in the"
+            " same commit)",
+            file=sys.stderr,
+        )
+        sys.exit(1)
 
     tensors = read_safetensors(model_path)
     golden = json.loads(Path(golden_path).read_text())
@@ -296,6 +339,12 @@ def main():
         "provenance": {
             "model": "sentence-transformers/all-MiniLM-L6-v2",
             "source": "https://huggingface.co/sentence-transformers/all-MiniLM-L6-v2/resolve/main/model.safetensors",
+            "source_revision": PINNED["model_revision"],
+            "source_immutable": f"https://huggingface.co/sentence-transformers/all-MiniLM-L6-v2/resolve/{PINNED['model_revision']}/model.safetensors",
+            "model_sha256": model_sha,
+            "corpus_path": "Katakuri/tests/fixtures/golden_minilm.json (sibling checkout)",
+            "corpus_sha256": corpus_sha,
+            "numpy_version": np.__version__,
             "license": "Apache-2.0",
             "weights": "layer-0 + embeddings subset, verbatim values; the word table pruned to the corpus vocabulary (verbatim rows, gathered); positions 0..max-S (verbatim rows)",
             "corpus": "Katakuri tests/fixtures/golden_minilm.json (singles + batch) — the shared tokenizer golden vectors",
