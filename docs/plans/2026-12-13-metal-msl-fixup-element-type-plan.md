@@ -29,6 +29,13 @@ make.
 `export CARGO_TARGET_AARCH64_APPLE_DARWIN_LINKER=/usr/bin/cc`.
 GPU tests serialize: one `cargo test` at a time.
 
+**Execution note (2026-12-13):** Tasks 0–7 executed. Two corrections
+learned on the way: the Task 5 hash loop as first written dereferenced a
+`u8` (fixed above), and Task 7's prediction was off — the matrix went
+59/37 → 88/8, but three of the remaining failures (`gpu_l3`'s
+`layer_norm` zero-variance row and both `gpu_golden` twins) were **not**
+Finding 1 after all. They are recorded in PR A's body as unattributed,
+with the fast-math hypothesis for PR B's experiment to confirm or reject.
 ---
 
 ### Task 0: Baseline
@@ -563,7 +570,7 @@ fn msl_cache_key(wgsl_source: &str) -> u64 {
         .iter()
         .chain(wgsl_source.as_bytes())
     {
-        hash ^= u64::from(*b);
+        hash ^= u64::from(b);
         hash = hash.wrapping_mul(0x100000001b3);
     }
     hash
