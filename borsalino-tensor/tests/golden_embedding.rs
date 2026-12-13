@@ -19,6 +19,51 @@ use common::{expected_bits, golden_encoder, load_fixture, max_abs, vector_rel};
 
 #[test]
 #[should_panic(expected = "non-finite")]
+fn golden_metrics_reject_a_nan_in_max_abs() {
+    // r2 #83 P2: f64::max(0.0, NaN) == 0.0 — a NaN difference folded
+    // away and max_abs returned 0.0 (a pass). The asserts now fire
+    // before the fold.
+    let _ = max_abs(&[f32::NAN, 1.0], &[1.0, 1.0]);
+}
+
+#[test]
+fn reshape_rule_check_validates_arity_and_rank() {
+    // r2 #83 P1: the count-based gate bypassed `infer` (which refuses
+    // for this rule), so it also bypassed the arity check — empty
+    // inputs PANICKED at inputs[0], and a rank-2 dims port silently
+    // passed the count comparison.
+    use borsalino_tensor::layout::Shape;
+    use borsalino_tensor::op::TensorOp;
+    use borsalino_tensor::ops::l0::Reshape;
+
+    let out = Shape::new(&[1]).expect("fixture");
+    match Reshape::SHAPE_RULE.check("reshape", &[], &out) {
+        Err(TensorError::ArityMismatch { op, expected, got }) => {
+            assert_eq!((op, expected, got), ("reshape", 2, 0));
+        }
+        other => panic!("expected ArityMismatch, got {other:?}"),
+    }
+
+    let a = Shape::new(&[1, 1]).expect("fixture");
+    let dims2 = Shape::new(&[1, 1]).expect("fixture");
+    match Reshape::SHAPE_RULE.check("reshape", &[&a, &dims2], &out) {
+        Err(TensorError::RankMismatch { op, port, .. }) => {
+            assert_eq!((op, port), ("reshape", 1));
+        }
+        other => panic!("expected RankMismatch, got {other:?}"),
+    }
+
+    // And the healthy path still validates by count.
+    let dims1 = Shape::new(&[1]).expect("fixture");
+    assert!(
+        Reshape::SHAPE_RULE
+            .check("reshape", &[&a, &dims1], &out)
+            .is_ok()
+    );
+}
+
+#[test]
+#[should_panic(expected = "non-finite")]
 fn golden_metrics_reject_a_nan_output() {
     // T4a r1 P2: a NaN metric disappears through f64::max — the
     // helper must fail loudly instead.

@@ -291,10 +291,26 @@ impl ShapeRule {
             // The sound declared-output gate for the one data-shaped
             // rule: a view preserves the element count exactly, so
             // the declared output is valid iff its COUNT matches the
-            // operand's (the dims port's rank is validated in
-            // `check_inputs` via the custom port gate). Comparing
-            // shapes would need the fabricated inference this rule
-            // now refuses.
+            // operand's. The rule bypasses `infer` (which refuses for
+            // this rule), so it validates what `infer` would have:
+            // ARITY and the dims port's rank-1 form — the r2 #83 P1
+            // was an empty-inputs panic (inputs[0] before any check)
+            // and a rank-2 dims port silently passing.
+            if inputs.len() != self.arity() {
+                return Err(TensorError::ArityMismatch {
+                    op,
+                    expected: self.arity(),
+                    got: inputs.len(),
+                });
+            }
+            if inputs[1].rank() != 1 {
+                return Err(TensorError::RankMismatch {
+                    op,
+                    port: 1,
+                    expected: "rank 1",
+                    got: inputs[1].rank(),
+                });
+            }
             if output.element_count() == inputs[0].element_count() {
                 return Ok(());
             }

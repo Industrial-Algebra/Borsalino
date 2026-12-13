@@ -181,13 +181,19 @@ pub fn vector_rel(got: &[f32], want: &[f32]) -> f64 {
 /// assertions as [`vector_rel`] (non-finite differences must fail,
 /// not fold away).
 pub fn max_abs(got: &[f32], want: &[f32]) -> f64 {
+    // The component-finiteness asserts run BEFORE the fold: a NaN
+    // difference folds away through f64::max (max returns the
+    // non-NaN operand — r2 #83 P2 measured max_abs(&[NAN], &[1.0])
+    // == 0.0), so the assert-after would never fire.
     assert!(!got.is_empty(), "empty comparison vector");
     assert_eq!(got.len(), want.len(), "comparison lengths differ");
-    let m = got
-        .iter()
+    for (name, v) in [("got", got), ("want", want)] {
+        for (i, x) in v.iter().enumerate() {
+            assert!(x.is_finite(), "{name}[{i}] is non-finite ({x})");
+        }
+    }
+    got.iter()
         .zip(want)
         .map(|(&g, &w)| ((g - w) as f64).abs())
-        .fold(0.0, f64::max);
-    assert!(m.is_finite(), "the metric is non-finite");
-    m
+        .fold(0.0, f64::max)
 }
