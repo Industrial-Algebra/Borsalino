@@ -24,13 +24,16 @@
 //!
 //! ## Borsalino-owned Metal objects
 //!
-//! Two classes remain this backend's to manage (explicitly NOT the
+//! Three classes remain this backend's to manage (explicitly NOT the
 //! substrate's): the `MTLComputePipelineState` products (owned +1 from
-//! `new…`, released in `drop_pipeline`) and the transient
-//! `_mslBufferSizes` constants (owned +1 from `newBufferWithBytes` in
-//! `bind_buffer_sizes`, released after `endEncoding` — Metal retains
-//! resources referenced by encoded commands, so the early release is
-//! safe even for in-flight async command buffers).
+//! `new…`, released in `drop_pipeline`), the transient `_mslBufferSizes`
+//! constants (owned +1 from `newBufferWithBytes` in `bind_buffer_sizes`,
+//! released after `endEncoding` — Metal retains resources referenced by
+//! encoded commands, so the early release is safe even for in-flight
+//! async command buffers), and the transient `MTLCompileOptions` (owned
+//! +1 from `new` in `compile_options`, released as soon as
+//! `newLibraryWithSource` returns). Every library is compiled with fast
+//! math disabled (`compile_options`).
 //!
 //! [zdm]: https://docs.rs/zunesha
 
@@ -83,6 +86,26 @@ unsafe fn nsstring_read(ns: *mut c_void) -> String {
     unsafe { std::ffi::CStr::from_ptr(utf8) }
         .to_string_lossy()
         .into_owned()
+}
+
+/// `MTLCompileOptions` for every library Borsalino compiles: fast math
+/// disabled (`setFastMathEnabled:NO`). Metal's default is fast math ON,
+/// which returned NaN for `tanh(x ≥ 44.37)`, flushed signed zeros
+/// (`tanh(x) = +0.0` for `|x| ≤ 2^-25`) and let a `12.0 / 6.0` mean leave
+/// a residue after subtraction (Metal verification 2026-12, Finding 3).
+///
+/// # Ownership
+///
+/// Owned (+1 from `new`); the caller must `release` it after
+/// `newLibraryWithSource` returns.
+unsafe fn compile_options() -> *mut c_void {
+    // Safety: `MTLCompileOptions` is a standard class — `new` returns an
+    // owned instance and `setFastMathEnabled:` takes a BOOL.
+    unsafe {
+        let opts: *mut c_void = msg_send![class!(MTLCompileOptions), new];
+        let _: () = msg_send![obj(opts), setFastMathEnabled: false];
+        opts
+    }
 }
 
 // ═══════════════════════════════════════════════════════════════════
@@ -210,9 +233,10 @@ fn msl_cache_dir() -> std::path::PathBuf {
 
 /// Format version of the on-disk MSL cache. Folded into
 /// [`msl_cache_key`], so a cache written under another version is a
-/// miss. Bump whenever the cached MSL's meaning changes — the output of
-/// [`naga_msl_fixup`] or the compile options — or stale MSL keeps being
-/// served for the same WGSL.
+/// miss. Bump whenever the cached MSL's meaning changes — i.e. the
+/// output of [`naga_msl_fixup`] — or stale MSL keeps being served for
+/// the same WGSL. Compile options are not part of the key: both the
+/// fresh and the cached path compile with [`compile_options`].
 const MSL_CACHE_FORMAT_VERSION: u64 = 2;
 
 /// Key of a WGSL source's cache entry: FNV-1a over
@@ -770,15 +794,14 @@ impl GpuBackend for MetalBackend {
             // Step 1: MTLLibrary from source
             let ns_src = nsstring(&msl_source);
             let mut err: *mut c_void = std::ptr::null_mut();
-            // EXPERIMENT: fast math off (MTLCompileOptions defaults to YES).
-            let opts: *mut c_void = msg_send![class!(MTLCompileOptions), new];
-            let _: () = msg_send![obj(opts), setFastMathEnabled: false];
+            let opts = compile_options();
             let library: *mut c_void = msg_send![
                 dev as *const objc::runtime::Object,
                 newLibraryWithSource: ns_src
                 options: opts
                 error: &mut err
             ];
+            // The library is built; the options are no longer referenced.
             let _: () = msg_send![obj(opts), release];
 
             if library.is_null() {
@@ -1369,12 +1392,15 @@ impl MetalBackend {
         unsafe {
             let ns_src = nsstring(msl_source);
             let mut err: *mut c_void = std::ptr::null_mut();
+            let opts = compile_options();
             let library: *mut c_void = msg_send![
                 dev as *const Object,
                 newLibraryWithSource: ns_src
-                options: std::ptr::null_mut::<c_void>()
+                options: opts
                 error: &mut err
             ];
+            // The library is built; the options are no longer referenced.
+            let _: () = msg_send![obj(opts), release];
 
             if library.is_null() {
                 let msg = if !err.is_null() {
