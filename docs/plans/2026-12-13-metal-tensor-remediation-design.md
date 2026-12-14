@@ -193,8 +193,10 @@ validation).
    instead of silently dropping the guard.
 2. *GPU regression:* `out[0] = arrayLength(&xs)` with an empty `xs` expects
    `0`; with five elements expects `5`. The red test writes only the length
-   (it never indexes `xs`), so it fails fast rather than hanging ~78 s. A
-   zero-length *view* case covers the `dispatch_v_ex` path.
+   (it never indexes `xs`), so it fails fast rather than hanging ~78 s. The
+   empty binding is a zero-length whole *buffer*: a zero-length *view* is
+   rejected by the substrate by design (`GpuBuffer::view`), and
+   `dispatch_ex` and `dispatch_v_ex` share `bind_buffer_sizes`.
 3. *Integration:* `gpu_sum_of_empty_input_is_zero` (`gpu_l1`) and
    `typed_empty_contracts_match_harness_dispatched_results` (`gpu_typed`)
    pass without the hang.

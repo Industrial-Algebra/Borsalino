@@ -1,0 +1,115 @@
+# PR C — Finding 2: `arrayLength` of an empty binding (implementation plan)
+
+Program: `docs/plans/2026-12-13-metal-tensor-remediation-design.md` §6.
+Branch: `fix/metal-array-length-empty`. Stacked locally on PR #88's
+branch (which carries PR #87 onto `develop`) because both touch
+`src/metal.rs`; it is moved onto `develop` before its PR is opened.
+
+## 1. Root cause, verified against naga 27.0.3
+
+`naga::back::msl::writer` emits the length of a runtime-sized array as
+two pieces. The helper `put_dynamic_array_max_index`
+(`src/back/msl/writer.rs:1485`) writes the **max index** (count minus
+one):
+
+```metal
+(_buffer_sizes.sizeN - O - S) / T
+```
+
+- `N` is the module-global index (`ArraySizeMember`, `size` prefix);
+- `O` is the byte offset of the array inside its binding (0 for a bare
+  `array<T>` binding; the trailing member's offset for a struct);
+- `S` is the element type's byte size, `T` the array stride.
+
+Its own comment (`writer.rs:1521-1531`) says the form "will fail if there
+are zero elements in the array, but the WebGPU `validating shader
+binding` rules … prevent that". Borsalino performs no WebGPU binding
+validation.
+
+Three call sites use the helper:
+
+| Site | Line | Emits | Reachable here? |
+|---|---|---|---|
+| `Expression::ArrayLength` | 2776 | `(1 + MAXIDX)` (`1 + MAXIDX` when `is_scoped`) | yes |
+| pre-access bounds comparison | 3016 | `1 + MAXIDX` | inert (`Unchecked` index policy) |
+| `Restrict` clamp | 3172 | bare `MAXIDX` | never (`Unchecked`) |
+
+A real cached kernel (`add_6de99c90b58bdc59.msl`):
+`if (i >= (1 + (_buffer_sizes.size2 - 0 - 4) / 4)) {`.
+
+`_buffer_sizes.sizeN` is `uint`; the literals are `int` and are promoted,
+so the arithmetic is unsigned. For a binding of `B` bytes the count is
+right whenever at least one element fits (`B ≥ O + S`). For an **empty**
+binding Borsalino binds `sizeN = 0` (every dispatch path fills the sizes
+buffer from the bound buffers' byte lengths — `dispatch_ex` and
+`dispatch_v_ex` both call `bind_buffer_sizes`), so `0 - O - S` wraps and
+the kernel sees `2^30` elements. The tensor kernels then loop over them
+(`SUM`: `for (var i = 0u; i < arrayLength(&input); …)`), which is the
+~78 s hang in `gpu_sum_of_empty_input_is_zero` and
+`typed_empty_contracts_match_harness_dispatched_results`.
+
+## 2. Change
+
+A pure text pass, `guard_empty_runtime_arrays`, applied inside
+[`naga_msl_fixup`] so that fresh translation and the cache both carry it:
+
+- every occurrence of `1 + ` immediately followed by a well-formed
+  `(_buffer_sizes.sizeN - O - S) / T` becomes
+
+  ```metal
+  ((_buffer_sizes.sizeN < (O + S)) ? 0u : 1 + (_buffer_sizes.sizeN - O - S) / T)
+  ```
+
+  — for `n ≥ 1` elements this is exactly naga's value; below `O + S`
+  bytes no element fits and it yields `0`. The comparison happens
+  before any subtraction, so nothing wraps.
+- a bare `MAXIDX` (no `1 + ` prefix) is left exactly as emitted: it is
+  not a count.
+- a `1 + (` whose remainder does not parse as the helper's output is
+  left as emitted — the pass never guesses. The golden test below is
+  what fails loudly if a naga upgrade changes the emission.
+
+`MSL_CACHE_FORMAT_VERSION` goes `2 → 3`: the cache stores post-fixup MSL,
+so cached, unguarded MSL must be invalidated.
+
+**Not chosen.** Rejecting zero-length bindings at dispatch would make the
+tensor layer's empty-input contracts fail on Metal only. Passing lengths
+as kernel parameters is a rewrite of every kernel. An upstream change is
+out of scope.
+
+## 3. Tests (each watched red before the fix)
+
+1. `translation_guards_runtime_array_lengths` — pure, real naga. WGSL
+   with `arrayLength` on a bare `array<f32>` and on a struct's trailing
+   `array<vec4<f32>>`. Asserts the guarded form with the right `N`, `O`,
+   `S`, `T` is present for both, and that **no** `1 + (_buffer_sizes.`
+   occurs outside a `? 0u : ` branch.
+2. `array_length_of_empty_binding_is_zero` — GPU, root Metal suite. The
+   kernel writes only the length (it never indexes the empty binding, so
+   the red run fails fast instead of hanging): a zero-length `f32` buffer
+   expects `0`; five elements expect `5`.
+3. `version_2_cache_key_is_a_miss` — GPU. A file staged at the
+   version-2 key with a body that cannot compile must be a miss.
+4. With the fix: unit tests of the pass on synthetic text — naga's
+   parenthesised and `is_scoped` shapes, a bare `MAXIDX` left alone, a
+   malformed remainder left alone.
+
+## 4. Verification
+
+Root Metal suite (`BORSALINO_REQUIRE_METAL=1 cargo test --features
+metal`), CPU door (`cargo test -p borsalino-tensor`), then the tensor
+GPU suites one process at a time on Hantaro:
+`gpu_l0`…`gpu_l3`, `gpu_typed`, `gpu_golden`. Expected after the fix:
+`gpu_l1` and `gpu_typed` green; the only remaining Metal failure is the
+recorded `gelu_tanh` residual (`gpu_l3`, PR #87).
+
+## 5. Correction to the design record
+
+Design §6 proposed "a zero-length *view* case" for `dispatch_v_ex`. A
+zero-length view is rejected by the substrate by design
+(`GpuBuffer::view`, `src/lib.rs`: "a storage binding must cover at least
+one element"), so no such case exists; the empty-input path is a
+zero-length whole buffer, and `dispatch_ex` and `dispatch_v_ex` share
+`bind_buffer_sizes`. The GPU regression binds a zero-length whole buffer.
+
+[`naga_msl_fixup`]: ../../src/metal.rs
