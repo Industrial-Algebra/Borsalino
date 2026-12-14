@@ -237,7 +237,7 @@ fn msl_cache_dir() -> std::path::PathBuf {
 /// output of [`naga_msl_fixup`] — or stale MSL keeps being served for
 /// the same WGSL. Compile options are not part of the key: both the
 /// fresh and the cached path compile with [`compile_options`].
-const MSL_CACHE_FORMAT_VERSION: u64 = 2;
+const MSL_CACHE_FORMAT_VERSION: u64 = 3;
 
 /// Key of a WGSL source's cache entry: FNV-1a over
 /// [`MSL_CACHE_FORMAT_VERSION`] and the source bytes.
@@ -297,7 +297,8 @@ fn sizes_buffer_bindings(module: &naga::Module) -> Vec<u32> {
 /// `device const <T>* name` / `device <T>* name`, carrying naga's own
 /// element-type name from the typedef; an alias with no recorded typedef
 /// is left exactly as emitted. It also normalises `metal::uint3` to
-/// `uint3` and drops empty structs.
+/// `uint3`, drops empty structs, and guards every runtime-array count
+/// against an empty binding ([`guard_empty_runtime_arrays`]).
 ///
 /// The rewrite exists because the reference-to-array form was reported to
 /// crash pipeline creation on Metal 3. It must never change a binding's
@@ -355,7 +356,7 @@ fn naga_msl_fixup(msl: &str) -> String {
         out.push('\n');
     }
 
-    out
+    guard_empty_runtime_arrays(&out)
 }
 
 fn fix_device_line(
@@ -410,6 +411,92 @@ fn identifier(s: &str) -> &str {
         .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
         .unwrap_or(s.len());
     &s[..end]
+}
+
+/// Guard every runtime-array **count** naga emitted against an empty
+/// binding (Metal verification 2026-12, Finding 2).
+///
+/// naga writes `arrayLength(&a)` — and its pre-access bounds check —
+/// as `1 + ` followed by the array's max index
+/// `(_buffer_sizes.sizeN - O - S) / T` (`put_dynamic_array_max_index`,
+/// naga 27; `N` is the module-global index, `O` the array's byte offset
+/// inside its binding, `S` the element size, `T` the stride).
+/// `_buffer_sizes.sizeN` is the binding's byte size as `uint`, so for a
+/// 0-byte binding `0 - O - S` wraps and the kernel sees 2^30 elements;
+/// naga's own comment relies on WebGPU binding validation, which
+/// Borsalino does not perform. Each such count becomes
+///
+/// ```text
+/// ((_buffer_sizes.sizeN < (O + S)) ? 0u : 1 + (_buffer_sizes.sizeN - O - S) / T)
+/// ```
+///
+/// which is naga's value whenever at least one element fits, and `0`
+/// below that. The comparison runs before any subtraction, so nothing
+/// wraps.
+///
+/// Only a `1 + ` directly followed by a well-formed max index is
+/// rewritten. A bare max index is not a count (naga emits one only
+/// under the `Restrict` policy, which Borsalino never selects), and a
+/// remainder that does not parse is left exactly as emitted — this
+/// pass never guesses. `translation_guards_runtime_array_lengths` is
+/// what fails loudly if a naga upgrade changes the emission.
+fn guard_empty_runtime_arrays(msl: &str) -> String {
+    const COUNT_PREFIX: &str = "1 + (_buffer_sizes.size";
+
+    let mut out = String::with_capacity(msl.len());
+    let mut rest = msl;
+    while let Some(start) = rest.find(COUNT_PREFIX) {
+        out.push_str(&rest[..start]);
+        let tail = &rest[start + COUNT_PREFIX.len()..];
+        match guarded_count(tail) {
+            Some((guarded, consumed)) => {
+                out.push_str("((_buffer_sizes.size");
+                out.push_str(&guarded);
+                out.push(')');
+                rest = &tail[consumed..];
+            }
+            None => {
+                out.push_str(COUNT_PREFIX);
+                rest = tail;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// `N - O - S) / T` (the text naga writes after
+/// `1 + (_buffer_sizes.size`) → the guarded remainder (it repeats the
+/// four numbers, so it is owned) and how much of `tail` it replaces.
+/// Anything else is `None`.
+fn guarded_count(tail: &str) -> Option<(String, usize)> {
+    let (n, after) = decimal_digits(tail)?;
+    let after = after.strip_prefix(" - ")?;
+    let (o, after) = decimal_digits(after)?;
+    let after = after.strip_prefix(" - ")?;
+    let (s, after) = decimal_digits(after)?;
+    let after = after.strip_prefix(") / ")?;
+    let (t, after) = decimal_digits(after)?;
+    // The stride's literal must end here: a suffix or a longer token
+    // is not naga's emission.
+    if after
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+    {
+        return None;
+    }
+    Some((
+        format!("{n} < ({o} + {s})) ? 0u : 1 + (_buffer_sizes.size{n} - {o} - {s}) / {t}"),
+        tail.len() - after.len(),
+    ))
+}
+
+/// Leading run of ASCII decimal digits → `(digits, remainder)`; `None`
+/// when there is none.
+fn decimal_digits(s: &str) -> Option<(&str, &str)> {
+    let end = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
+    (end > 0).then(|| (&s[..end], &s[end..]))
 }
 
 // ═══════════════════════════════════════════════════════════════════
@@ -2226,6 +2313,57 @@ fn probe() {
             .filter(|(i, _)| !msl[..*i].ends_with("? 0u : "))
             .count();
         assert_eq!(unguarded, 0, "an unguarded length survived:\n{msl}");
+    }
+
+    /// The pass rewrites only `1 + ` followed by a well-formed max
+    /// index — in either shape naga emits — and leaves the rest of the
+    /// line exactly as emitted.
+    #[test]
+    fn empty_binding_guard_rewrites_only_counts() {
+        // `arrayLength`, not `is_scoped`: naga's own parens wrap the guard.
+        assert_eq!(
+            guard_empty_runtime_arrays("    if (a > (1 + (_buffer_sizes.size3 - 8 - 12) / 16)) {"),
+            "    if (a > (((_buffer_sizes.size3 < (8 + 12)) ? 0u : 1 + (_buffer_sizes.size3 - 8 - 12) / 16))) {"
+        );
+        // `arrayLength`, `is_scoped`: no naga parens — the guard supplies its own.
+        assert_eq!(
+            guard_empty_runtime_arrays("    foo(1 + (_buffer_sizes.size0 - 0 - 4) / 4, x);"),
+            "    foo(((_buffer_sizes.size0 < (0 + 4)) ? 0u : 1 + (_buffer_sizes.size0 - 0 - 4) / 4), x);"
+        );
+        // Two counts on one line.
+        assert_eq!(
+            guard_empty_runtime_arrays(
+                "(1 + (_buffer_sizes.size1 - 16 - 16) / 16) + (1 + (_buffer_sizes.size2 - 0 - 4) / 4)"
+            ),
+            "(((_buffer_sizes.size1 < (16 + 16)) ? 0u : 1 + (_buffer_sizes.size1 - 16 - 16) / 16)) + (((_buffer_sizes.size2 < (0 + 4)) ? 0u : 1 + (_buffer_sizes.size2 - 0 - 4) / 4))"
+        );
+        // A bare max index is not a count.
+        let bare = "    b[min(unsigned(i), (_buffer_sizes.size0 - 0 - 4) / 4)]";
+        assert_eq!(guard_empty_runtime_arrays(bare), bare);
+        // Text with no count is returned unchanged.
+        assert_eq!(
+            guard_empty_runtime_arrays("kernel void k() {}\n"),
+            "kernel void k() {}\n"
+        );
+    }
+
+    /// A remainder that does not parse as naga's max index is left
+    /// exactly as emitted — the pass never guesses.
+    #[test]
+    fn empty_binding_guard_leaves_unknown_shapes_alone() {
+        let untouched = [
+            "1 + (_buffer_sizes.size0 - x - 4) / 4", // non-literal offset
+            "1 + (_buffer_sizes.size - 0 - 4) / 4",  // no member index
+            "1 + (_buffer_sizes.size0 - 0 - 4)",     // no division
+            "1 + (_buffer_sizes.size0 - 0 - 4) / 4u", // suffixed stride
+            "1 + (_buffer_sizes.size0 - 0 - 4) / ",  // no stride
+            "1 + (_buffer_sizes.size0x - 0 - 4) / 4", // malformed member
+            "1 + _buffer_sizes.size0",
+            "1 + (other.size0 - 0 - 4) / 4",
+        ];
+        for text in untouched {
+            assert_eq!(guard_empty_runtime_arrays(text), text, "{text}");
+        }
     }
 
     /// The GPU-side contract (Finding 2): `arrayLength` of an empty
