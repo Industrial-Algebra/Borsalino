@@ -113,3 +113,19 @@ zero-length whole buffer, and `dispatch_ex` and `dispatch_v_ex` share
 `bind_buffer_sizes`. The GPU regression binds a zero-length whole buffer.
 
 [`naga_msl_fixup`]: ../../src/metal.rs
+
+## 6. Outcome (2026-12-14, fix at `cc70f67`)
+
+- **Red, for the predicted reasons:** GPU `left: [1073741824]`,
+  `right: [0]`; the golden test found the bare-array length unguarded;
+  the version-2 cache entry was served.
+- **Green:** root Metal suite 54 → 59 (five new tests). Tensor GPU
+  matrix on Metal 93/3 → **95/1**: `gpu_l0` 11/0, `gpu_l1` 18/0,
+  `gpu_l2` 12/0, `gpu_l3` 12/1, `gpu_typed` 39/0, `gpu_golden` 3/0.
+- Each suite now finishes in 1–6 s; the two Finding 2 tests used to
+  hang ~78 s each.
+- The one remaining failure is the recorded `gelu_tanh` residual
+  (`gpu_l3`), unchanged by this PR.
+- Correction while implementing: naga's helper is named
+  `put_dynamic_array_max_index` (not `write_runtime_size`), and a bare
+  max index is emitted only under the `Restrict` policy.
