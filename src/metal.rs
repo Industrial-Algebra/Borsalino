@@ -770,12 +770,16 @@ impl GpuBackend for MetalBackend {
             // Step 1: MTLLibrary from source
             let ns_src = nsstring(&msl_source);
             let mut err: *mut c_void = std::ptr::null_mut();
+            // EXPERIMENT: fast math off (MTLCompileOptions defaults to YES).
+            let opts: *mut c_void = msg_send![class!(MTLCompileOptions), new];
+            let _: () = msg_send![obj(opts), setFastMathEnabled: false];
             let library: *mut c_void = msg_send![
                 dev as *const objc::runtime::Object,
                 newLibraryWithSource: ns_src
-                options: std::ptr::null_mut::<c_void>()
+                options: opts
                 error: &mut err
             ];
+            let _: () = msg_send![obj(opts), release];
 
             if library.is_null() {
                 let msg = if !err.is_null() {
