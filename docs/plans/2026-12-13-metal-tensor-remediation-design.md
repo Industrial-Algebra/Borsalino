@@ -82,7 +82,10 @@ validate, binding map, `msl::write_string`, emitted-name lookup,
 `sizes_buffer_bindings`, fixup) into one pure function returning
 `{ msl, sizes_bindings, emitted_entry }`. `compile` calls it. This is
 behavior-preserving and lets PR A and PR C unit-test the *real*
-translation pipeline on CPU, in every CI job, without a device.
+translation pipeline on CPU, without a device. (`mod metal` is gated on
+`target_os = "macos"`, so these tests compile and run only on macOS
+today: the self-hosted macOS CI job and local runs. Running them on the
+Linux jobs is a recorded follow-up, §9.)
 
 **Cache-key versioning.** Replace the two copies of the FNV-1a computation
 with one `msl_cache_key(entry_point, wgsl_source)` that folds in a
@@ -245,6 +248,22 @@ is running.
   toolchain matrix.
 - **Stale caches.** Hantaro holds 36 pre-fix cached MSL files. The versioned
   key makes them unreachable; nothing needs deleting by hand.
+
+### Recorded follow-ups (PR #86 review, round 1 — outside this program's PRs)
+
+- **Tighten the fix-up's declarator match.** `fix_device_line` takes the
+  parameter name from the first `&` after `device type_N`, and its
+  mutability from `contains("const&")` over the rest of the line — both
+  inherited from the original code. naga 27 emits one `device` declarator
+  per line (verified across every cached MSL file, helper-function
+  parameters included), so an address-of `&` later in the line or two
+  declarators on one line cannot arise from its output. Match the exact
+  `device <alias> const& <name>` / `device <alias>& <name>` declarator at
+  the match position, and add CPU regressions for those two inputs.
+- **Run the device-free translation tests off macOS.** `mod metal` is
+  `cfg(all(feature = "metal", target_os = "macos"))`, so `translate_wgsl`
+  and its tests exist only on macOS. Expose the translation module to
+  non-macOS test builds so the Linux CI jobs execute them.
 
 ## 10. Standing rules
 
