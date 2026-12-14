@@ -246,7 +246,7 @@ is running.
   `|arg| ∈ [4.181, 8.965]`). Dispatched at the Metal-evaluated argument
   of each violator (verified against an echo kernel of `GELU_TANH`'s
   argument expression, which matches fma-contracted `x + 0.044715 * c`
-  on all 513 non-subnormal sweep inputs), Metal's precise `tanh` differs
+  on all 513 samples with non-subnormal CPU argument results), Metal's precise `tanh` differs
   from macOS libm's by one or two binary32 spacings: 21 cases `+1`
   toward `±1`, 1 case `+2` (`x = -5`), and 7 cases `-1` toward `0`, with
   9 exact-saturation (`-1.0`) cases; Metal returns `1.0` from
