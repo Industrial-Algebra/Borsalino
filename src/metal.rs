@@ -1879,6 +1879,55 @@ fn probe(@builtin(global_invocation_id) gid: vec3<u32>) {
         assert_eq!(result, params.to_vec());
     }
 
+    /// Regression (Metal verification 2026-12, Finding 3): on finite
+    /// inputs `tanh` must be finite, saturate to ±1 for large `|x|`, and
+    /// keep the sign of tiny inputs. With the default compile options
+    /// Metal returned NaN for every tested `x ≥ 44.37`, `0.0` on
+    /// `x ∈ {44.0 … 44.36}`, and `+0.0` (sign lost) for `|x| ≤ 2^-25`.
+    #[test]
+    #[serial_test::serial]
+    fn tanh_is_finite_and_sign_preserving() {
+        let Some(backend) = test_device() else { return };
+
+        let wgsl = r#"
+            @group(0) @binding(0) var<storage, read> input: array<f32>;
+            @group(0) @binding(1) var<storage, read_write> output: array<f32>;
+
+            @compute @workgroup_size(64)
+            fn tanh_probe(@builtin(global_invocation_id) gid: vec3<u32>) {
+                let i = gid.x;
+                if (i >= 8u) { return; }
+                output[i] = tanh(input[i]);
+            }
+        "#;
+
+        let xs: [f32; 8] = [88.0, 44.37, 44.0, 100.0, -88.0, -44.37, 1e-30, -1e-30];
+        let pipeline = backend.compile("tanh_probe", wgsl).unwrap();
+        let input = backend.create_buffer(&xs).unwrap();
+        let output = backend.create_buffer_uninit::<f32>(8).unwrap();
+        backend
+            .dispatch(&pipeline, &[&input, &output], (1, 1, 1))
+            .unwrap();
+
+        let got: Vec<f32> = backend.read_buffer(&output).unwrap();
+        for (&x, &g) in xs.iter().zip(got.iter()) {
+            let expected = x.tanh();
+            assert!(g.is_finite(), "tanh({x:e}) = {g:e}: not finite");
+            assert_eq!(
+                g.is_sign_negative(),
+                expected.is_sign_negative(),
+                "tanh({x:e}) = {g:e}: sign lost (cpu {expected:e})"
+            );
+            let distance = g.to_bits().abs_diff(expected.to_bits());
+            assert!(
+                distance <= 2,
+                "tanh({x:e}) = {g:e} (0x{:08x}), cpu {expected:e} (0x{:08x}): {distance} bit distance",
+                g.to_bits(),
+                expected.to_bits()
+            );
+        }
+    }
+
     // ── View-binding runtime tests (T2d-1's deferred Metal
     // verification — written when the self-hosted Apple Silicon runner
     // returned; these run only where a Metal device exists, and the CI
