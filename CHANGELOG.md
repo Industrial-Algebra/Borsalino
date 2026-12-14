@@ -354,6 +354,20 @@ verification)
   magnitude spreads, huge-but-valid declared shapes, and order-sensitive
   fixtures that fail under any other summation order.
 
+### Fixed (borsalino) — Metal: storage bindings keep their element types
+
+- The MSL fix-up rewrote every runtime-sized storage array to `float*`,
+  dropping the element type naga emits in `typedef <T> type_N[1];`. An
+  `array<u32>` binding (`params`, gather `indices`) was therefore read
+  through a float→uint conversion and written back through uint→float:
+  small integers (denormal `f32` bit patterns) came back as `0u`. The
+  fix-up now carries naga's element-type name and leaves an alias with
+  no recorded typedef untouched. Found by the `borsalino-tensor` Metal
+  gate (Finding 1, PR #85).
+- The on-disk MSL cache key now includes a format version
+  (`MSL_CACHE_FORMAT_VERSION`), so MSL cached before this fix is a miss
+  instead of being served to `compile_cached`.
+
 ## [0.8.0] — 2026-10-23
 
 ### Changed — Zunesha 0.2.0 (published)

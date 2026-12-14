@@ -122,10 +122,6 @@ fn drop_pipeline(raw: *mut c_void) {
 
 // ── MSL post-processing ──────────────────────────────────────────
 
-/// Post-process naga-generated MSL to fix Metal 3 compatibility.
-/// Naga emits `device type_N const&` / `device type_N&` (references to
-/// fixed-size arrays), but Metal 3's pipeline creation crashes with this
-/// syntax. Converts to pointer syntax and strips unused structs.
 /// First-line marker embedded in cached MSL carrying the buffer-sizes
 /// layout (`// borsalino:sizes 0,1,2` — binding numbers in module
 /// declaration order). Compilation caches without it are pre-header and
@@ -202,6 +198,38 @@ fn emitted_entry_name(
         .map(|name| name.clone())
 }
 
+/// Cache directory: `$XDG_CACHE_HOME/borsalino`, else `~/.cache/borsalino`.
+fn msl_cache_dir() -> std::path::PathBuf {
+    std::env::var("XDG_CACHE_HOME")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|_| {
+            std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".cache")
+        })
+        .join("borsalino")
+}
+
+/// Format version of the on-disk MSL cache. Folded into
+/// [`msl_cache_key`], so a cache written under another version is a
+/// miss. Bump whenever the cached MSL's meaning changes — the output of
+/// [`naga_msl_fixup`] or the compile options — or stale MSL keeps being
+/// served for the same WGSL.
+const MSL_CACHE_FORMAT_VERSION: u64 = 2;
+
+/// Key of a WGSL source's cache entry: FNV-1a over
+/// [`MSL_CACHE_FORMAT_VERSION`] and the source bytes.
+fn msl_cache_key(wgsl_source: &str) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for &b in MSL_CACHE_FORMAT_VERSION
+        .to_le_bytes()
+        .iter()
+        .chain(wgsl_source.as_bytes())
+    {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
 /// Binding numbers of module globals carrying runtime-sized arrays, in
 /// **module declaration order** — this is the field order of naga's
 /// synthesized `struct _mslBufferSizes` (one `uint sizeN;` per such
@@ -237,14 +265,35 @@ fn sizes_buffer_bindings(module: &naga::Module) -> Vec<u32> {
         .collect()
 }
 
+/// Post-process naga-generated MSL into pointer-syntax parameters.
+///
+/// naga emits each runtime-sized storage array as a `typedef <T>
+/// type_N[1];` alias used as `device type_N const& name` /
+/// `device type_N& name`. This rewrites those parameters to
+/// `device const <T>* name` / `device <T>* name`, carrying naga's own
+/// element-type name from the typedef; an alias with no recorded typedef
+/// is left exactly as emitted. It also normalises `metal::uint3` to
+/// `uint3` and drops empty structs.
+///
+/// The rewrite exists because the reference-to-array form was reported to
+/// crash pipeline creation on Metal 3. It must never change a binding's
+/// type: rewriting every array to `float*` made `array<u32>` bindings
+/// read back as `0u` (Metal verification 2026-12, Finding 1).
 fn naga_msl_fixup(msl: &str) -> String {
+    // Element type of each runtime-array alias: `typedef uint type_2[1];`
+    // → `type_2` → `uint`.
+    let element_types: std::collections::HashMap<&str, &str> = msl
+        .lines()
+        .filter_map(|line| array_typedef(line.trim()))
+        .collect();
+
     let mut out = String::with_capacity(msl.len());
 
     for line in msl.lines() {
         let trimmed = line.trim();
 
-        // Skip `typedef float type_N[1];` lines
-        if trimmed.starts_with("typedef ") && trimmed.contains("type_") && trimmed.ends_with("];") {
+        // Drop each recorded alias's typedef line
+        if array_typedef(trimmed).is_some() {
             continue;
         }
 
@@ -264,15 +313,15 @@ fn naga_msl_fixup(msl: &str) -> String {
         // Fix `metal::uint3` → `uint3`
         let line = line.replace("metal::uint3", "uint3");
 
-        // Fix `device type_N const& name` → `device const float* name`
-        if let Some(fixed) = fix_device_line(&line, false) {
+        // Fix `device type_N const& name` → `device const <T>* name`
+        if let Some(fixed) = fix_device_line(&line, false, &element_types) {
             out.push_str(&fixed);
             out.push('\n');
             continue;
         }
 
-        // Fix `device type_N& name` → `device float* name`
-        if let Some(fixed) = fix_device_line(&line, true) {
+        // Fix `device type_N& name` → `device <T>* name`
+        if let Some(fixed) = fix_device_line(&line, true, &element_types) {
             out.push_str(&fixed);
             out.push('\n');
             continue;
@@ -285,7 +334,11 @@ fn naga_msl_fixup(msl: &str) -> String {
     out
 }
 
-fn fix_device_line(line: &str, mutable: bool) -> Option<String> {
+fn fix_device_line(
+    line: &str,
+    mutable: bool,
+    element_types: &std::collections::HashMap<&str, &str>,
+) -> Option<String> {
     let type_start = line.find("device type_")?;
     let after_device = &line[type_start..];
 
@@ -298,6 +351,10 @@ fn fix_device_line(line: &str, mutable: bool) -> Option<String> {
         return None; // Const pass: skip lines without const&
     }
 
+    // The alias sits between `device ` and ` const&` / `&`.
+    let alias = identifier(&after_device["device ".len()..]);
+    let element = element_types.get(alias)?; // unrecorded: leave as emitted
+
     let idx_after_type = after_device.find('&')? + 1;
     let rest = after_device[idx_after_type..].trim_start();
     let name_end = rest
@@ -306,12 +363,154 @@ fn fix_device_line(line: &str, mutable: bool) -> Option<String> {
     let name = &rest[..name_end];
     let suffix = &rest[name_end..];
     let prefix = if mutable {
-        "device float* "
+        format!("device {element}* ")
     } else {
-        "device const float* "
+        format!("device const {element}* ")
     };
     let before = &line[..type_start];
     Some(format!("{before}{prefix}{name}{suffix}"))
+}
+
+/// `typedef <T> type_N[1];` → `Some((type_N, T))`. Anything else is
+/// `None` — in particular a fixed-size alias (`[2];`), which naga does
+/// not use for bindings and this fix-up must not touch.
+fn array_typedef(line: &str) -> Option<(&str, &str)> {
+    let rest = line.strip_prefix("typedef ")?.strip_suffix("[1];")?;
+    let (element, alias) = rest.rsplit_once(' ')?;
+    Some((alias, element))
+}
+
+/// Leading identifier of `s` (ASCII alphanumerics and `_`).
+fn identifier(s: &str) -> &str {
+    let end = s
+        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .unwrap_or(s.len());
+    &s[..end]
+}
+
+// ═══════════════════════════════════════════════════════════════════
+// WGSL → MSL translation (device-independent)
+// ═══════════════════════════════════════════════════════════════════
+
+/// The device-independent product of translating one WGSL entry point.
+struct TranslatedMsl {
+    /// Post-processed MSL, ready for `newLibraryWithSource`.
+    msl: String,
+    /// Binding numbers of the runtime-array globals — the field order of
+    /// naga's `_mslBufferSizes` (see [`sizes_buffer_bindings`]).
+    sizes_bindings: Vec<u32>,
+    /// The entry-point name naga EMITTED, i.e. the name the compiled
+    /// library contains (see [`emitted_entry_name`]).
+    emitted_entry: String,
+}
+
+/// Translate one WGSL entry point to post-processed MSL — parse,
+/// validate, bind `@group(0) @binding(N)` to `buffer(N)`, emit, fix up.
+///
+/// Touches no device, so the whole chain is unit-testable.
+///
+/// # Errors
+///
+/// Returns [`GpuError::CompileFailed`] if the source does not parse,
+/// validate, or translate.
+fn translate_wgsl(entry_point: &str, wgsl_source: &str) -> Result<TranslatedMsl> {
+    let module = wgsl::parse_str(wgsl_source).map_err(|e| GpuError::CompileFailed {
+        entry: entry_point.into(),
+        message: e.emit_to_string(wgsl_source),
+    })?;
+
+    let mut validator = Validator::new(ValidationFlags::all(), Capabilities::all());
+    let info = validator
+        .validate(&module)
+        .map_err(|e| GpuError::CompileFailed {
+            entry: entry_point.into(),
+            message: e.emit_to_string(wgsl_source),
+        })?;
+
+    // Build resource binding map: @group(0) @binding(N) → buffer(N)
+    let mut resources = msl::BindingMap::new();
+    for (_, global) in module.global_variables.iter() {
+        if let Some(ref binding) = global.binding {
+            let mutable = matches!(
+                global.space,
+                naga::AddressSpace::Storage { access }
+                    if access.contains(naga::StorageAccess::STORE)
+            );
+            resources.insert(
+                naga::ResourceBinding {
+                    group: binding.group,
+                    binding: binding.binding,
+                },
+                msl::BindTarget {
+                    buffer: Some(binding.binding as msl::Slot),
+                    texture: None,
+                    sampler: None,
+                    external_texture: None,
+                    mutable,
+                },
+            );
+        }
+    }
+
+    let entry_resources = msl::EntryPointResources {
+        resources,
+        push_constant_buffer: None,
+        sizes_buffer: Some(30u8),
+    };
+
+    let mut msl_opts = msl::Options {
+        fake_missing_bindings: false,
+        bounds_check_policies: naga::proc::BoundsCheckPolicies {
+            index: naga::proc::BoundsCheckPolicy::Unchecked,
+            buffer: naga::proc::BoundsCheckPolicy::Unchecked,
+            image_load: naga::proc::BoundsCheckPolicy::Unchecked,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    msl_opts
+        .per_entry_point_map
+        .insert(entry_point.into(), entry_resources);
+
+    let (mut msl_source, translation) =
+        msl::write_string(&module, &info, &msl_opts, &msl::PipelineOptions::default()).map_err(
+            |e| GpuError::CompileFailed {
+                entry: entry_point.into(),
+                message: format!("MSL emission failed: {e}"),
+            },
+        )?;
+
+    // naga may have renamed the entry point (MSL reserves `main`,
+    // section 1.4.4) — the library contains the EMITTED name, so that
+    // is what must be looked up (and cached). A failed translation
+    // for the requested entry point is an error, not a fallback; an
+    // entry point absent from the module keeps the requested name
+    // (the library lookup then fails with the established error).
+    let emitted_entry = match emitted_entry_name(&module, &translation, entry_point) {
+        None => entry_point.to_string(),
+        Some(Err(e)) => {
+            return Err(GpuError::CompileFailed {
+                entry: entry_point.into(),
+                message: format!("entry point '{entry_point}' cannot be translated to MSL: {e}"),
+            });
+        }
+        Some(Ok(name)) => name,
+    };
+
+    // The naga buffer-sizes layout must be captured before MSL
+    // emission (it is a property of the module, and the dispatch
+    // paths bind per-pipeline layout entries — see
+    // `sizes_buffer_bindings`).
+    let sizes_bindings = sizes_buffer_bindings(&module);
+
+    // Fix naga MSL for Metal 3 compatibility
+    msl_source = naga_msl_fixup(&msl_source);
+
+    Ok(TranslatedMsl {
+        msl: msl_source,
+        sizes_bindings,
+        emitted_entry,
+    })
 }
 
 // ═══════════════════════════════════════════════════════════════════
@@ -540,117 +739,21 @@ impl GpuBackend for MetalBackend {
     }
 
     fn compile(&self, entry_point: &str, wgsl_source: &str) -> Result<ComputePipeline> {
-        // Step 0: Translate WGSL → MSL via naga
-        let module = wgsl::parse_str(wgsl_source).map_err(|e| GpuError::CompileFailed {
-            entry: entry_point.into(),
-            message: e.emit_to_string(wgsl_source),
-        })?;
-
-        let mut validator = Validator::new(ValidationFlags::all(), Capabilities::all());
-        let info = validator
-            .validate(&module)
-            .map_err(|e| GpuError::CompileFailed {
-                entry: entry_point.into(),
-                message: e.emit_to_string(wgsl_source),
-            })?;
-
-        // Build resource binding map: @group(0) @binding(N) → buffer(N)
-        let mut resources = msl::BindingMap::new();
-        for (_, global) in module.global_variables.iter() {
-            if let Some(ref binding) = global.binding {
-                let mutable = matches!(
-                    global.space,
-                    naga::AddressSpace::Storage { access }
-                        if access.contains(naga::StorageAccess::STORE)
-                );
-                resources.insert(
-                    naga::ResourceBinding {
-                        group: binding.group,
-                        binding: binding.binding,
-                    },
-                    msl::BindTarget {
-                        buffer: Some(binding.binding as msl::Slot),
-                        texture: None,
-                        sampler: None,
-                        external_texture: None,
-                        mutable,
-                    },
-                );
-            }
-        }
-
-        let entry_resources = msl::EntryPointResources {
-            resources,
-            push_constant_buffer: None,
-            sizes_buffer: Some(30u8),
-        };
-
-        let mut msl_opts = msl::Options {
-            fake_missing_bindings: false,
-            bounds_check_policies: naga::proc::BoundsCheckPolicies {
-                index: naga::proc::BoundsCheckPolicy::Unchecked,
-                buffer: naga::proc::BoundsCheckPolicy::Unchecked,
-                image_load: naga::proc::BoundsCheckPolicy::Unchecked,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        msl_opts
-            .per_entry_point_map
-            .insert(entry_point.into(), entry_resources);
-
-        let (mut msl_source, translation) =
-            msl::write_string(&module, &info, &msl_opts, &msl::PipelineOptions::default())
-                .map_err(|e| GpuError::CompileFailed {
-                    entry: entry_point.into(),
-                    message: format!("MSL emission failed: {e}"),
-                })?;
-
-        // naga may have renamed the entry point (MSL reserves `main`,
-        // section 1.4.4) — the library contains the EMITTED name, so that
-        // is what must be looked up (and cached). A failed translation
-        // for the requested entry point is an error, not a fallback; an
-        // entry point absent from the module keeps the requested name
-        // (the library lookup then fails with the established error).
-        let emitted_entry = match emitted_entry_name(&module, &translation, entry_point) {
-            None => entry_point.to_string(),
-            Some(Err(e)) => {
-                return Err(GpuError::CompileFailed {
-                    entry: entry_point.into(),
-                    message: format!(
-                        "entry point '{entry_point}' cannot be translated to MSL: {e}"
-                    ),
-                });
-            }
-            Some(Ok(name)) => name,
-        };
-
-        // The naga buffer-sizes layout must be captured before MSL
-        // emission (it is a property of the module, and the dispatch
-        // paths bind per-pipeline layout entries — see
-        // `sizes_buffer_bindings`).
-        let sizes_bindings = sizes_buffer_bindings(&module);
-
-        // Fix naga MSL for Metal 3 compatibility
-        msl_source = naga_msl_fixup(&msl_source);
+        let TranslatedMsl {
+            msl: msl_source,
+            sizes_bindings,
+            emitted_entry,
+        } = translate_wgsl(entry_point, wgsl_source)?;
 
         // Best-effort disk cache (completes compile_cached's design — the
         // MSL carries the sizes header so the layout round-trips).
         {
-            let dir = std::env::var("XDG_CACHE_HOME")
-                .map(std::path::PathBuf::from)
-                .unwrap_or_else(|_| {
-                    std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default())
-                        .join(".cache")
-                })
-                .join("borsalino");
+            let dir = msl_cache_dir();
             let _ = std::fs::create_dir_all(&dir);
-            let mut hash: u64 = 0xcbf29ce484222325;
-            for &b in wgsl_source.as_bytes() {
-                hash ^= b as u64;
-                hash = hash.wrapping_mul(0x100000001b3);
-            }
-            let path = dir.join(format!("{entry_point}_{hash:016x}.msl"));
+            let path = dir.join(format!(
+                "{entry_point}_{:016x}.msl",
+                msl_cache_key(wgsl_source)
+            ));
             let _ = std::fs::write(
                 &path,
                 format!(
@@ -1091,21 +1194,12 @@ impl GpuBackend for MetalBackend {
     }
 
     fn compile_cached(&self, entry_point: &str, wgsl_source: &str) -> Result<ComputePipeline> {
-        let cache_dir = std::env::var("XDG_CACHE_HOME")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|_| {
-                let home = std::env::var("HOME").unwrap_or_default();
-                std::path::PathBuf::from(home).join(".cache")
-            })
-            .join("borsalino");
+        let cache_dir = msl_cache_dir();
         let _ = std::fs::create_dir_all(&cache_dir);
-
-        let mut hash: u64 = 0xcbf29ce484222325;
-        for &byte in wgsl_source.as_bytes() {
-            hash ^= byte as u64;
-            hash = hash.wrapping_mul(0x100000001b3);
-        }
-        let cache_path = cache_dir.join(format!("{entry_point}_{hash:016x}.msl"));
+        let cache_path = cache_dir.join(format!(
+            "{entry_point}_{:016x}.msl",
+            msl_cache_key(wgsl_source)
+        ));
 
         if let Ok(cached_msl) = std::fs::read_to_string(&cache_path) {
             // The first line must carry the sizes header (see
@@ -1433,6 +1527,100 @@ fn k(@builtin(global_invocation_id) gid: vec3<u32>) {
         assert!(split_sizes_header("// language: metal1.0\nno header").is_none());
     }
 
+    /// `naga_msl_fixup` must carry each runtime-sized array's element type
+    /// from naga's `typedef <T> type_N[1];` into the rewritten parameter:
+    /// `array<u32>` is `device const uint*`, never `float*`.
+    #[test]
+    fn fixup_preserves_array_element_types() {
+        // The shape naga 27 emits (binding per line, alias per array).
+        let msl = "\
+typedef float type_1[1];
+typedef uint type_2[1];
+
+kernel void k(
+  metal::uint3 gid [[thread_position_in_grid]]
+, device type_1 const& xs [[buffer(0)]]
+, device type_2 const& params [[buffer(1)]]
+, device type_2& out [[buffer(2)]]
+) {
+  out[0] = params[0] + uint(xs[0]);
+}
+";
+        let fixed = naga_msl_fixup(msl);
+        assert!(
+            fixed.contains("device const float* xs [[buffer(0)]]"),
+            "{fixed}"
+        );
+        assert!(
+            fixed.contains("device const uint* params [[buffer(1)]]"),
+            "{fixed}"
+        );
+        assert!(fixed.contains("device uint* out [[buffer(2)]]"), "{fixed}");
+        assert!(
+            !fixed.contains("type_"),
+            "recorded typedef aliases must not survive: {fixed}"
+        );
+        assert!(
+            fixed.contains("uint3 gid"),
+            "the unrelated metal::uint3 rewrite stays: {fixed}"
+        );
+    }
+
+    /// An array alias with no recorded typedef is left exactly as naga
+    /// emitted it — both the use and its typedef. Guessing `float` is the
+    /// bug this replaces.
+    #[test]
+    fn fixup_leaves_unrecorded_array_aliases_untouched() {
+        let msl = "\
+typedef float type_1[2];
+
+kernel void k(
+  device type_9 const& odd [[buffer(0)]]
+) {
+}
+";
+        assert_eq!(naga_msl_fixup(msl), msl);
+    }
+
+    /// Through real naga output, every storage binding keeps the element
+    /// type naga emitted — scalars and vectors, read-only and read-write.
+    #[test]
+    fn translation_keeps_binding_element_types() {
+        let wgsl = r#"
+@group(0) @binding(0) var<storage, read> params: array<u32>;
+@group(0) @binding(1) var<storage, read> pairs: array<vec2<f32>>;
+@group(0) @binding(2) var<storage, read_write> out: array<u32>;
+@group(0) @binding(3) var<storage, read> xs: array<f32>;
+
+@compute @workgroup_size(64)
+fn probe(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let i = gid.x;
+    if (i >= 4u) { return; }
+    out[i] = params[i] + u32(pairs[i].x) + u32(xs[i]);
+}
+"#;
+        let t = translate_wgsl("probe", wgsl).unwrap();
+        assert_eq!(t.emitted_entry, "probe");
+        assert_eq!(t.sizes_bindings, vec![0, 1, 2, 3]);
+        let line = |binding: u8| -> String {
+            t.msl
+                .lines()
+                .find(|l| l.contains(&format!("[[buffer({binding})]]")))
+                .unwrap_or_else(|| panic!("no parameter at buffer {binding}:\n{}", t.msl))
+                .trim()
+                .to_string()
+        };
+        assert_eq!(line(0), ", device const uint* params [[buffer(0)]]");
+        assert_eq!(line(1), ", device const metal::float2* pairs [[buffer(1)]]");
+        assert_eq!(line(2), ", device uint* out [[buffer(2)]]");
+        assert_eq!(line(3), ", device const float* xs [[buffer(3)]]");
+        assert!(
+            !t.msl.contains("type_"),
+            "recorded typedef aliases must not survive:\n{}",
+            t.msl
+        );
+    }
+
     /// naga renames MSL-reserved entry-point names: `main` is forbidden
     /// by the Metal Shading Language Specification (section 1.4.4), so a
     /// WGSL `fn main` emits a differently-named MSL kernel — and the
@@ -1655,6 +1843,42 @@ fn k(@builtin(global_invocation_id) gid: vec3<u32>) {
         // Normal destruction — see add_one_kernel.
     }
 
+    /// Regression (Metal verification 2026-12, Finding 1): the MSL fix-up
+    /// rewrote every runtime-sized array binding to `float*`, erasing the
+    /// element type naga carries in `typedef <T> type_N[1];`. A
+    /// `params: array<u32>` buffer was therefore read as `float` and
+    /// converted, so small integers — denormal `f32` bit patterns — came
+    /// back as `0u`. The values hit every class: denormals, `-0.0`, and a
+    /// normal.
+    #[test]
+    #[serial_test::serial]
+    fn u32_storage_binding_keeps_its_element_type() {
+        let Some(backend) = test_device() else { return };
+
+        let wgsl = r#"
+            @group(0) @binding(0) var<storage, read> params: array<u32>;
+            @group(0) @binding(1) var<storage, read_write> out: array<u32>;
+
+            @compute @workgroup_size(64)
+            fn echo_params(@builtin(global_invocation_id) gid: vec3<u32>) {
+                let i = gid.x;
+                if (i >= 4u) { return; }
+                out[i] = params[i];
+            }
+        "#;
+
+        let params: [u32; 4] = [11, 7, 0x8000_0000, 0x4049_0fdb];
+        let pipeline = backend.compile("echo_params", wgsl).unwrap();
+        let input = backend.create_buffer(&params).unwrap();
+        let output = backend.create_buffer_uninit::<u32>(4).unwrap();
+        backend
+            .dispatch(&pipeline, &[&input, &output], (1, 1, 1))
+            .unwrap();
+
+        let result: Vec<u32> = backend.read_buffer(&output).unwrap();
+        assert_eq!(result, params.to_vec());
+    }
+
     // ── View-binding runtime tests (T2d-1's deferred Metal
     // verification — written when the self-hosted Apple Silicon runner
     // returned; these run only where a Metal device exists, and the CI
@@ -1673,6 +1897,20 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     if (i < arrayLength(&src)) { dst[i] = src[i]; }
 }
 "#;
+
+    /// Restores `XDG_CACHE_HOME` on drop, even if the test panics — a
+    /// leaked override would poison every later serial test's cache path
+    /// (r2 P3). `var_os`, not `var`: an env var set to non-UTF-8 bytes is
+    /// still restorable as OsString.
+    struct RestoreEnv(Option<std::ffi::OsString>);
+    impl Drop for RestoreEnv {
+        fn drop(&mut self) {
+            match self.0.take() {
+                Some(v) => unsafe { std::env::set_var("XDG_CACHE_HOME", v) },
+                None => unsafe { std::env::remove_var("XDG_CACHE_HOME") },
+            }
+        }
+    }
 
     /// r1 P1 regression: a legacy-format cache (sizes header WITHOUT the
     /// emitted-entry field) must be treated as a MISS. The pre-fix
@@ -1703,18 +1941,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
         let _ = std::fs::remove_dir_all(&tmp);
         let _ = std::fs::create_dir_all(&tmp);
         // A drop guard restores the variable even if an assertion below
-        // panics — a leaked override would poison every later serial
-        // test's cache path (r2 P3). `var_os`, not `var`: an env var
-        // set to non-UTF-8 bytes is still restorable as OsString.
-        struct RestoreEnv(Option<std::ffi::OsString>);
-        impl Drop for RestoreEnv {
-            fn drop(&mut self) {
-                match self.0.take() {
-                    Some(v) => unsafe { std::env::set_var("XDG_CACHE_HOME", v) },
-                    None => unsafe { std::env::remove_var("XDG_CACHE_HOME") },
-                }
-            }
-        }
+        // panics — see `RestoreEnv`.
         let _guard = RestoreEnv(std::env::var_os("XDG_CACHE_HOME"));
         unsafe { std::env::set_var("XDG_CACHE_HOME", &tmp) };
 
@@ -1730,11 +1957,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
             .insert("main".into(), msl::EntryPointResources::default());
         let (msl_body, _) =
             msl::write_string(&module, &info, &msl_opts, &msl::PipelineOptions::default()).unwrap();
-        let mut hash: u64 = 0xcbf29ce484222325;
-        for &b in wgsl.as_bytes() {
-            hash ^= b as u64;
-            hash = hash.wrapping_mul(0x100000001b3);
-        }
+        let hash = msl_cache_key(wgsl);
         let path = tmp.join("borsalino").join(format!("main_{hash:016x}.msl"));
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         // Legacy format: header WITHOUT the ` fn <name>` field.
@@ -1767,6 +1990,65 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
 
         // The env guard (above) restores XDG_CACHE_HOME on scope exit,
         // panic or not.
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// The cache key includes `MSL_CACHE_FORMAT_VERSION`. MSL cached under
+    /// the pre-version key (bare FNV-1a of the WGSL) predates the fix-up
+    /// that keeps binding element types; serving it would resurrect
+    /// Finding 1 for every `compile_cached` user. A file is staged at the
+    /// OLD key with a body that cannot compile: serving it fails, a miss
+    /// compiles fresh and writes at the NEW key.
+    #[test]
+    #[serial_test::serial]
+    fn pre_version_cache_key_is_a_miss() {
+        let Some(backend) = test_device() else { return };
+        let wgsl = r#"
+@group(0) @binding(0) var<storage, read> input: array<f32>;
+@group(0) @binding(1) var<storage, read_write> output: array<f32>;
+@compute @workgroup_size(64)
+fn k(@builtin(global_invocation_id) id: vec3<u32>) {
+    if (id.x >= arrayLength(&input)) { return; }
+    output[id.x] = input[id.x] + 2.0;
+}
+"#;
+        let tmp = std::env::temp_dir().join("borsalino_pre_version_cache_test");
+        let _ = std::fs::remove_dir_all(&tmp);
+        let dir = tmp.join("borsalino");
+        let _ = std::fs::create_dir_all(&dir);
+        let _guard = RestoreEnv(std::env::var_os("XDG_CACHE_HOME"));
+        unsafe { std::env::set_var("XDG_CACHE_HOME", &tmp) };
+
+        // The pre-version key: FNV-1a over the WGSL bytes alone.
+        let mut old_key: u64 = 0xcbf29ce484222325;
+        for &b in wgsl.as_bytes() {
+            old_key ^= u64::from(b);
+            old_key = old_key.wrapping_mul(0x100000001b3);
+        }
+        let stale = dir.join(format!("k_{old_key:016x}.msl"));
+        std::fs::write(
+            &stale,
+            format!(
+                "{}\nkernel void k() {{ this is not metal }}",
+                make_sizes_header(&[0, 1], "k")
+            ),
+        )
+        .unwrap();
+
+        let pipeline = backend.compile_cached("k", wgsl);
+        let p = match pipeline {
+            Ok(p) => p,
+            Err(e) => panic!("a pre-version cache must be a miss, never served: {e:?}"),
+        };
+        let input = backend.create_buffer(&[1.0f32, 2.0, 3.0, 4.0]).unwrap();
+        let output = backend.create_buffer_uninit::<f32>(4).unwrap();
+        backend.dispatch(&p, &[&input, &output], (1, 1, 1)).unwrap();
+        let got: Vec<f32> = backend.read_buffer(&output).unwrap();
+        assert_eq!(got, vec![3.0, 4.0, 5.0, 6.0]);
+
+        let fresh = dir.join(format!("k_{:016x}.msl", msl_cache_key(wgsl)));
+        assert!(fresh.is_file(), "cache rewritten at the versioned key");
+
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
