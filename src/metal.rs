@@ -2177,6 +2177,147 @@ fn k(@builtin(global_invocation_id) id: vec3<u32>) {
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
+    // ═══════════════════════════════════════════════════════════════
+    // Finding 2 — `arrayLength` of an empty binding
+    // ═══════════════════════════════════════════════════════════════
+
+    /// Through real naga output, every runtime-array length is guarded
+    /// against an empty binding. naga emits `arrayLength` as
+    /// `1 + (_buffer_sizes.sizeN - O - S) / T`, which wraps for a
+    /// -byte binding (its own comment relies on WebGPU binding
+    /// validation, which Borsalino does not perform): an empty input
+    /// looked like 2^30 elements (Metal verification 2026-12, Finding
+    /// 2). The last assertion makes a naga upgrade that changes the
+    /// emission fail loudly instead of silently dropping the guard.
+    #[test]
+    fn translation_guards_runtime_array_lengths() {
+        let wgsl = r#"
+struct Block { prefix: u32, tail: array<vec4<f32>>, };
+@group(0) @binding(0) var<storage, read> xs: array<f32>;
+@group(0) @binding(1) var<storage, read> block: Block;
+@group(0) @binding(2) var<storage, read_write> out: array<u32>;
+
+@compute @workgroup_size(1)
+fn probe() {
+    let a = arrayLength(&xs);
+    let b = arrayLength(&block.tail);
+    if (a + b > 0u) { out[0] = a + b; }
+}
+"#;
+        let t = translate_wgsl("probe", wgsl).unwrap();
+        let msl = t.msl;
+        // Bare `array<f32>`: global 0, offset 0, element 4, stride 4.
+        assert!(
+            msl.contains(
+                "((_buffer_sizes.size0 < (0 + 4)) ? 0u : 1 + (_buffer_sizes.size0 - 0 - 4) / 4)"
+            ),
+            "unguarded bare-array length:\n{msl}"
+        );
+        // `Block.tail` (`array<vec4<f32>>` at offset 16): global 1,
+        // element 16, stride 16.
+        assert!(
+            msl.contains(
+                "((_buffer_sizes.size1 < (16 + 16)) ? 0u : 1 + (_buffer_sizes.size1 - 16 - 16) / 16)"
+            ),
+            "unguarded struct-tail length:\n{msl}"
+        );
+        let unguarded = msl
+            .match_indices("1 + (_buffer_sizes.")
+            .filter(|(i, _)| !msl[..*i].ends_with("? 0u : "))
+            .count();
+        assert_eq!(unguarded, 0, "an unguarded length survived:\n{msl}");
+    }
+
+    /// The GPU-side contract (Finding 2): `arrayLength` of an empty
+    /// binding is `0`, and is unchanged for a non-empty one. The kernel
+    /// writes only the length — it never indexes the empty binding — so
+    /// an unguarded translation fails on the value instead of hanging.
+    #[test]
+    #[serial_test::serial]
+    fn array_length_of_empty_binding_is_zero() {
+        let Some(backend) = test_device() else { return };
+        let kernel = r#"
+@group(0) @binding(0) var<storage, read> xs: array<f32>;
+@group(0) @binding(1) var<storage, read_write> out: array<u32>;
+@compute @workgroup_size(1)
+fn probe() { out[0] = arrayLength(&xs); }
+"#;
+        let pipeline = backend.compile("probe", kernel).unwrap();
+        let out = backend.create_buffer_uninit::<u32>(1).unwrap();
+
+        let empty = backend.create_buffer::<f32>(&[]).unwrap();
+        backend
+            .dispatch(&pipeline, &[&empty, &out], (1, 1, 1))
+            .unwrap();
+        let got: Vec<u32> = backend.read_buffer(&out).unwrap();
+        assert_eq!(got, vec![0], "arrayLength of an empty binding");
+
+        let five = backend.create_buffer(&[0.0f32; 5]).unwrap();
+        backend
+            .dispatch(&pipeline, &[&five, &out], (1, 1, 1))
+            .unwrap();
+        let got: Vec<u32> = backend.read_buffer(&out).unwrap();
+        assert_eq!(got, vec![5], "arrayLength of five elements");
+    }
+
+    /// MSL cached under the version-2 key predates the empty-binding
+    /// guard: its `arrayLength` wraps for a 0-byte binding (Finding 2).
+    /// A file staged at the OLD key with a body that cannot compile must
+    /// be a miss; a hit would serve unguarded MSL to every
+    /// `compile_cached` user.
+    #[test]
+    #[serial_test::serial]
+    fn version_2_cache_key_is_a_miss() {
+        let Some(backend) = test_device() else { return };
+        let wgsl = r#"
+@group(0) @binding(0) var<storage, read> input: array<f32>;
+@group(0) @binding(1) var<storage, read_write> output: array<f32>;
+@compute @workgroup_size(64)
+fn k(@builtin(global_invocation_id) id: vec3<u32>) {
+    if (id.x >= arrayLength(&input)) { return; }
+    output[id.x] = input[id.x] + 2.0;
+}
+"#;
+        let tmp = std::env::temp_dir().join("borsalino_version_2_cache_test");
+        let _ = std::fs::remove_dir_all(&tmp);
+        let dir = tmp.join("borsalino");
+        let _ = std::fs::create_dir_all(&dir);
+        let _guard = RestoreEnv(std::env::var_os("XDG_CACHE_HOME"));
+        unsafe { std::env::set_var("XDG_CACHE_HOME", &tmp) };
+
+        // The version-2 key: FNV-1a over `2u64` (LE) then the WGSL.
+        let mut old_key: u64 = 0xcbf29ce484222325;
+        for &b in 2u64.to_le_bytes().iter().chain(wgsl.as_bytes()) {
+            old_key ^= u64::from(b);
+            old_key = old_key.wrapping_mul(0x100000001b3);
+        }
+        let stale = dir.join(format!("k_{old_key:016x}.msl"));
+        std::fs::write(
+            &stale,
+            format!(
+                "{}\nkernel void k() {{ this is not metal }}",
+                make_sizes_header(&[0, 1], "k")
+            ),
+        )
+        .unwrap();
+
+        let pipeline = backend.compile_cached("k", wgsl);
+        let p = match pipeline {
+            Ok(p) => p,
+            Err(e) => panic!("a version-2 cache entry must be a miss, never served: {e:?}"),
+        };
+        let input = backend.create_buffer(&[1.0f32, 2.0, 3.0, 4.0]).unwrap();
+        let output = backend.create_buffer_uninit::<f32>(4).unwrap();
+        backend.dispatch(&p, &[&input, &output], (1, 1, 1)).unwrap();
+        let got: Vec<f32> = backend.read_buffer(&output).unwrap();
+        assert_eq!(got, vec![3.0, 4.0, 5.0, 6.0]);
+
+        let fresh = dir.join(format!("k_{:016x}.msl", msl_cache_key(wgsl)));
+        assert!(fresh.is_file(), "cache rewritten at the versioned key");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
     /// Regression (found by this PR's first mac CI run): a WGSL entry
     /// point named `main` — the most natural name, and one the Vulkan
     /// door accepts — used to fail on Metal with a confusing "function
