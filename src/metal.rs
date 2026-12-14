@@ -1883,34 +1883,31 @@ fn probe(@builtin(global_invocation_id) gid: vec3<u32>) {
         assert_eq!(result, params.to_vec());
     }
 
-    /// Regression (Metal verification 2026-12, Finding 3): on finite
-    /// inputs `tanh` must be finite, saturate to ±1 for large `|x|`, and
-    /// keep the sign of tiny inputs. With the default compile options
-    /// Metal returned NaN for every tested `x ≥ 44.37`, `0.0` on
-    /// `x ∈ {44.0 … 44.36}`, and `+0.0` (sign lost) for `|x| ≤ 2^-25`.
-    #[test]
-    #[serial_test::serial]
-    fn tanh_is_finite_and_sign_preserving() {
-        let Some(backend) = test_device() else { return };
+    /// Kernel and samples of the Finding 3 regression: large positive
+    /// inputs (NaN with fast math), the `0.0` zone below it, and signed
+    /// tiny inputs.
+    const TANH_PROBE_WGSL: &str = r#"
+        @group(0) @binding(0) var<storage, read> input: array<f32>;
+        @group(0) @binding(1) var<storage, read_write> output: array<f32>;
 
-        let wgsl = r#"
-            @group(0) @binding(0) var<storage, read> input: array<f32>;
-            @group(0) @binding(1) var<storage, read_write> output: array<f32>;
+        @compute @workgroup_size(64)
+        fn tanh_probe(@builtin(global_invocation_id) gid: vec3<u32>) {
+            let i = gid.x;
+            if (i >= 8u) { return; }
+            output[i] = tanh(input[i]);
+        }
+    "#;
+    const TANH_PROBE_INPUT: [f32; 8] = [88.0, 44.37, 44.0, 100.0, -88.0, -44.37, 1e-30, -1e-30];
 
-            @compute @workgroup_size(64)
-            fn tanh_probe(@builtin(global_invocation_id) gid: vec3<u32>) {
-                let i = gid.x;
-                if (i >= 8u) { return; }
-                output[i] = tanh(input[i]);
-            }
-        "#;
-
-        let xs: [f32; 8] = [88.0, 44.37, 44.0, 100.0, -88.0, -44.37, 1e-30, -1e-30];
-        let pipeline = backend.compile("tanh_probe", wgsl).unwrap();
+    /// Dispatch `TANH_PROBE_WGSL` through `pipeline` and assert the
+    /// finite-input contract: finite, sign-preserving, within 2 bit
+    /// distances of the CPU reference.
+    fn assert_tanh_contract(backend: &MetalBackend, pipeline: &ComputePipeline) {
+        let xs = TANH_PROBE_INPUT;
         let input = backend.create_buffer(&xs).unwrap();
         let output = backend.create_buffer_uninit::<f32>(8).unwrap();
         backend
-            .dispatch(&pipeline, &[&input, &output], (1, 1, 1))
+            .dispatch(pipeline, &[&input, &output], (1, 1, 1))
             .unwrap();
 
         let got: Vec<f32> = backend.read_buffer(&output).unwrap();
@@ -1930,6 +1927,55 @@ fn probe(@builtin(global_invocation_id) gid: vec3<u32>) {
                 expected.to_bits()
             );
         }
+    }
+
+    /// Regression (Metal verification 2026-12, Finding 3): on finite
+    /// inputs `tanh` must be finite, saturate to ±1 for large `|x|`, and
+    /// keep the sign of tiny inputs. With the default compile options
+    /// Metal returned NaN for every tested `x ≥ 44.37`, `0.0` on
+    /// `x ∈ {44.0 … 44.36}`, and `+0.0` (sign lost) for `|x| ≤ 2^-25`.
+    #[test]
+    #[serial_test::serial]
+    fn tanh_is_finite_and_sign_preserving() {
+        let Some(backend) = test_device() else { return };
+        let pipeline = backend.compile("tanh_probe", TANH_PROBE_WGSL).unwrap();
+        assert_tanh_contract(&backend, &pipeline);
+    }
+
+    /// The cached-MSL path (`compile_msl`) must compile with the same
+    /// options as the WGSL path. Round 0 is a cache miss (compiled from
+    /// WGSL); round 1 is a hit, served from the file round 0 wrote.
+    #[test]
+    #[serial_test::serial]
+    fn cached_msl_keeps_the_same_compile_options() {
+        let Some(backend) = test_device() else { return };
+
+        let tmp = std::env::temp_dir().join("borsalino_compile_options_cache_test");
+        let _ = std::fs::remove_dir_all(&tmp);
+        let _guard = RestoreEnv(std::env::var_os("XDG_CACHE_HOME"));
+        unsafe { std::env::set_var("XDG_CACHE_HOME", &tmp) };
+
+        // Round 0: empty cache directory — a miss, compiled from WGSL.
+        let fresh = backend
+            .compile_cached("tanh_probe", TANH_PROBE_WGSL)
+            .unwrap();
+        assert_tanh_contract(&backend, &fresh);
+        let cached = tmp.join("borsalino").join(format!(
+            "tanh_probe_{:016x}.msl",
+            msl_cache_key(TANH_PROBE_WGSL)
+        ));
+        assert!(
+            cached.is_file(),
+            "round 0 must write the cache file round 1 reads"
+        );
+
+        // Round 1: a hit — the cached text, compiled by `compile_msl`.
+        let hit = backend
+            .compile_cached("tanh_probe", TANH_PROBE_WGSL)
+            .unwrap();
+        assert_tanh_contract(&backend, &hit);
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     // ── View-binding runtime tests (T2d-1's deferred Metal
