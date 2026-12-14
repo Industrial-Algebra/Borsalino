@@ -237,6 +237,20 @@ is running.
   PR A lands they may exceed their 5080 bounds. That would be a real
   measurement and a contract decision (per-backend bounds through a PR of
   their own), not something this program widens.
+  *Outcome (2026-12-13, after PRs A and B):* `softmax` 2 ulp (bound 64),
+  `layer_norm` 2.521e-7 rel, fused attention 1.435e-6 (bound 1e-5) — all
+  within their bounds; the fused-vs-composed bit-exactness test passes.
+- **`gelu_tanh` on Metal under precise math (measured, PR #87).** Metal's
+  precise `tanh` differs from macOS libm's by one binary32 spacing toward
+  1 over much of the near-saturation range, and returns exactly `1.0`
+  from `arg = 8.317766` where libm does so only from `9.010914`. The
+  kernel's `0.5 · x · (1 + tanh(arg))` divides by `1 + tanh(arg)`, so on
+  the seam test's 515-sample sweep 29 negative-`x` samples exceed the
+  1e-4 ruler (max 2.980e-1; `x ∈ [-5.145, -3.432]`). Operator decision
+  (2026-12-13): recorded for the `borsalino-tensor` owners — a
+  per-backend ruler for `|arg| ≳ 4.1` on negative inputs, or a formula
+  without the cancellation. The Metal gate stays red on this one test
+  until then; PR E carries it in the seam table.
 - **Fused-vs-composed bit-exactness** may fail with a real difference on
   Apple's compiler. Precise math should make it *more* likely to hold; if it
   does not, the options are contract decisions (handoff §5).
