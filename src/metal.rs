@@ -2081,6 +2081,18 @@ fn probe(@builtin(global_invocation_id) gid: vec3<u32>) {
             cached.is_file(),
             "round 0 must write the cache file round 1 reads"
         );
+        // The written file must be a complete entry: a header-only
+        // write leaves a valid header and an empty body, and every
+        // result still passed because the reader fell back to a fresh
+        // compile (PR #89 r1 P2).
+        let text = std::fs::read_to_string(&cached).unwrap();
+        let (_sizes, emitted, body) =
+            split_sizes_header(&text).expect("round 0 writes a sizes header");
+        assert_eq!(emitted, Some("tanh_probe"));
+        assert!(
+            !body.is_empty(),
+            "round 0 must write a BODY, not just a header"
+        );
 
         // Round 1: a hit — the cached text, compiled by `compile_msl`.
         let hit = backend
@@ -2156,6 +2168,61 @@ kernel void k(
             got,
             vec![101.0, 102.0, 103.0, 104.0],
             "a hit must compile the CACHED text, not fall back to the WGSL (+2.0)"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// The REAL writer-to-reader round trip, made observable (PR #89
+    /// r1 P2): `cached_msl_hit_serves_the_cached_text` seeds its own
+    /// file, which covers the reader but not the production writer.
+    /// Here round 0 is the production writer; its body is then edited
+    /// to different semantics (`metal::tanh(` → `(`, the identity), so
+    /// round 1 must return the INPUTS, not their tanh — proving the
+    /// hit compiled the file the production writer wrote.
+    #[test]
+    #[serial_test::serial]
+    fn cached_msl_round_trip_serves_the_written_body() {
+        let Some(backend) = test_device() else { return };
+        let tmp = std::env::temp_dir().join("borsalino_cache_round_trip_test");
+        let _ = std::fs::remove_dir_all(&tmp);
+        let _guard = RestoreEnv(std::env::var_os("XDG_CACHE_HOME"));
+        unsafe { std::env::set_var("XDG_CACHE_HOME", &tmp) };
+
+        let fresh = backend
+            .compile_cached("tanh_probe", TANH_PROBE_WGSL)
+            .unwrap();
+        assert_tanh_contract(&backend, &fresh);
+        let cached = tmp.join("borsalino").join(format!(
+            "tanh_probe_{:016x}.msl",
+            msl_cache_key(TANH_PROBE_WGSL)
+        ));
+        let text = std::fs::read_to_string(&cached).expect("round 0 writes the cache");
+        let (_sizes, emitted, body) =
+            split_sizes_header(&text).expect("the writer emits a sizes header");
+        assert_eq!(emitted, Some("tanh_probe"));
+        assert!(
+            !body.is_empty(),
+            "a header-only write is a round-trip failure"
+        );
+
+        let edited = text.replace("metal::tanh(", "(");
+        assert_ne!(edited, text, "the cached body must contain metal::tanh(");
+        std::fs::write(&cached, edited).unwrap();
+
+        let hit = backend
+            .compile_cached("tanh_probe", TANH_PROBE_WGSL)
+            .unwrap();
+        let input = backend.create_buffer(&TANH_PROBE_INPUT).unwrap();
+        let output = backend.create_buffer_uninit::<f32>(8).unwrap();
+        backend
+            .dispatch(&hit, &[&input, &output], (1, 1, 1))
+            .unwrap();
+        let got: Vec<f32> = backend.read_buffer(&output).unwrap();
+        assert_eq!(
+            got,
+            TANH_PROBE_INPUT.to_vec(),
+            "round 1 must serve the written (edited) body, not a fresh WGSL compile"
         );
 
         let _ = std::fs::remove_dir_all(&tmp);
@@ -2430,16 +2497,70 @@ fn probe() {
             "1 + (_buffer_sizes.size0x - 0 - 4) / 4", // malformed member
             "1 + _buffer_sizes.size0",
             "1 + (other.size0 - 0 - 4) / 4",
+            // Token boundaries (PR #89 r1 P2): the last digit of another
+            // token is not the count's `1`, and a decimal point is a
+            // numeric continuation, not a token boundary.
+            "11 + (_buffer_sizes.size0 - 0 - 4) / 4",
+            "v1 + (_buffer_sizes.size0 - 0 - 4) / 4",
+            "1 + (_buffer_sizes.size0 - 0 - 4) / 4.0",
         ];
         for text in untouched {
             assert_eq!(guard_empty_runtime_arrays(text), text, "{text}");
         }
     }
 
+    /// Multi-digit global indices, and a count used as an operand of a
+    /// larger expression (PR #89 r1 P2): with ten preceding runtime
+    /// arrays naga emits `size10`, and the guard must apply there too —
+    /// a mutant rejecting multi-digit indices survived the whole suite
+    /// before this fixture, and an empty `array<f32>` at `size10` then
+    /// read back `1073741824` instead of `0`. The assertions are the
+    /// exact guarded MSL, not merely the absence of the old spelling.
+    #[test]
+    fn translation_guards_multi_digit_global_indices() {
+        let mut wgsl = String::new();
+        for i in 0..11 {
+            wgsl.push_str(&format!(
+                "@group(0) @binding({i}) var<storage, read> a{i}: array<f32>;\n"
+            ));
+        }
+        wgsl.push_str(
+            "@group(0) @binding(11) var<storage, read_write> out: array<u32>;\n\
+             @compute @workgroup_size(1)\n\
+             fn probe() {\n    let n = arrayLength(&a10) * 2u",
+        );
+        for i in 0..10 {
+            wgsl.push_str(&format!(" + arrayLength(&a{i})"));
+        }
+        wgsl.push_str(";\n    if (n > 0u) { out[0] = n; }\n}\n");
+
+        let t = translate_wgsl("probe", &wgsl).unwrap();
+        let msl = t.msl;
+        for member in ["size10", "size0"] {
+            assert!(
+                msl.contains(&format!(
+                    "((_buffer_sizes.{member} < (0 + 4)) ? 0u : 1 + (_buffer_sizes.{member} - 0 - 4) / 4)"
+                )),
+                "unguarded {member}:\n{msl}"
+            );
+        }
+        let unguarded = msl
+            .match_indices("1 + (_buffer_sizes.")
+            .filter(|(i, _)| !msl[..*i].ends_with("? 0u : "))
+            .count();
+        assert_eq!(unguarded, 0, "an unguarded length survived:\n{msl}");
+    }
+
     /// The GPU-side contract (Finding 2): `arrayLength` of an empty
     /// binding is `0`, and is unchanged for a non-empty one. The kernel
     /// writes only the length — it never indexes the empty binding — so
     /// an unguarded translation fails on the value instead of hanging.
+    /// The output starts at a nonzero SENTINEL: an uninitialized buffer
+    /// happened to read `[0]`, so a skipped dispatch or a skipped write
+    /// passed the empty assertion vacuously (PR #89 r1 P2). Both
+    /// dispatches launch exactly ONE thread: `dispatch` hardcodes 256
+    /// threads per group regardless of `@workgroup_size(1)`, which
+    /// raced 256 non-atomic stores on the same word.
     #[test]
     #[serial_test::serial]
     fn array_length_of_empty_binding_is_zero() {
@@ -2451,18 +2572,18 @@ fn probe() {
 fn probe() { out[0] = arrayLength(&xs); }
 "#;
         let pipeline = backend.compile("probe", kernel).unwrap();
-        let out = backend.create_buffer_uninit::<u32>(1).unwrap();
+        let out = backend.create_buffer(&[u32::MAX]).unwrap();
 
         let empty = backend.create_buffer::<f32>(&[]).unwrap();
         backend
-            .dispatch(&pipeline, &[&empty, &out], (1, 1, 1))
+            .dispatch_ex(&pipeline, &[&empty, &out], (1, 1, 1), (1, 1, 1))
             .unwrap();
         let got: Vec<u32> = backend.read_buffer(&out).unwrap();
         assert_eq!(got, vec![0], "arrayLength of an empty binding");
 
         let five = backend.create_buffer(&[0.0f32; 5]).unwrap();
         backend
-            .dispatch(&pipeline, &[&five, &out], (1, 1, 1))
+            .dispatch_ex(&pipeline, &[&five, &out], (1, 1, 1), (1, 1, 1))
             .unwrap();
         let got: Vec<u32> = backend.read_buffer(&out).unwrap();
         assert_eq!(got, vec![5], "arrayLength of five elements");
