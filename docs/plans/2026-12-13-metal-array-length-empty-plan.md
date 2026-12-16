@@ -155,3 +155,6 @@ file:
   red-test diagnostic (`2026-12-13-metal-precise-math-plan.md:100`).
   Reproduced: the format string prints `tanh(8.8e1) = NaN: not finite`.
   Corrected.
+- Branch history: after #88 merged, this branch was rebased onto
+  `develop` @ `075bbaf`; the pre-rebase fix commit `cc70f67` is
+  `f1e7972` after the rebase, with identical tree content.
