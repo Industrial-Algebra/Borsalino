@@ -368,6 +368,18 @@ verification)
   (`MSL_CACHE_FORMAT_VERSION`), so MSL cached before this fix is a miss
   instead of being served to `compile_cached`.
 
+### Changed (borsalino) — Metal: pipelines compile with fast math disabled
+
+- Every Metal library is now compiled with `MTLCompileOptions`
+  `fastMathEnabled = NO` — on both the WGSL path and the cached-MSL
+  path, through one shared helper. With Metal's default (fast math on),
+  `tanh(x)` returned `NaN` for every tested `x ≥ 44.37` and `+0.0` (sign
+  lost) for `|x| ≤ 2^-25`, `gelu_tanh(x)` returned `NaN` for `x ≥ 10.1`,
+  and a `12.0 / 6.0` mean left a residue after subtraction. Results on
+  Metal may differ in the last bits from earlier releases, and
+  transcendentals may be slower. Found by the `borsalino-tensor` Metal
+  gate (Finding 3, PR #85).
+
 ## [0.8.0] — 2026-10-23
 
 ### Changed — Zunesha 0.2.0 (published)

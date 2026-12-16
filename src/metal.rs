@@ -24,13 +24,16 @@
 //!
 //! ## Borsalino-owned Metal objects
 //!
-//! Two classes remain this backend's to manage (explicitly NOT the
+//! Three classes remain this backend's to manage (explicitly NOT the
 //! substrate's): the `MTLComputePipelineState` products (owned +1 from
-//! `new…`, released in `drop_pipeline`) and the transient
-//! `_mslBufferSizes` constants (owned +1 from `newBufferWithBytes` in
-//! `bind_buffer_sizes`, released after `endEncoding` — Metal retains
-//! resources referenced by encoded commands, so the early release is
-//! safe even for in-flight async command buffers).
+//! `new…`, released in `drop_pipeline`), the transient `_mslBufferSizes`
+//! constants (owned +1 from `newBufferWithBytes` in `bind_buffer_sizes`,
+//! released after `endEncoding` — Metal retains resources referenced by
+//! encoded commands, so the early release is safe even for in-flight
+//! async command buffers), and the transient `MTLCompileOptions` (owned
+//! +1 from `new` in `compile_options`, released as soon as
+//! `newLibraryWithSource` returns). Every library is compiled with fast
+//! math disabled (`compile_options`).
 //!
 //! [zdm]: https://docs.rs/zunesha
 
@@ -83,6 +86,26 @@ unsafe fn nsstring_read(ns: *mut c_void) -> String {
     unsafe { std::ffi::CStr::from_ptr(utf8) }
         .to_string_lossy()
         .into_owned()
+}
+
+/// `MTLCompileOptions` for every library Borsalino compiles: fast math
+/// disabled (`setFastMathEnabled:NO`). Metal's default is fast math ON,
+/// which returned NaN for `tanh(x ≥ 44.37)`, flushed signed zeros
+/// (`tanh(x) = +0.0` for `|x| ≤ 2^-25`) and let a `12.0 / 6.0` mean leave
+/// a residue after subtraction (Metal verification 2026-12, Finding 3).
+///
+/// # Ownership
+///
+/// Owned (+1 from `new`); the caller must `release` it after
+/// `newLibraryWithSource` returns.
+unsafe fn compile_options() -> *mut c_void {
+    // Safety: `MTLCompileOptions` is a standard class — `new` returns an
+    // owned instance and `setFastMathEnabled:` takes a BOOL.
+    unsafe {
+        let opts: *mut c_void = msg_send![class!(MTLCompileOptions), new];
+        let _: () = msg_send![obj(opts), setFastMathEnabled: false];
+        opts
+    }
 }
 
 // ═══════════════════════════════════════════════════════════════════
@@ -210,9 +233,10 @@ fn msl_cache_dir() -> std::path::PathBuf {
 
 /// Format version of the on-disk MSL cache. Folded into
 /// [`msl_cache_key`], so a cache written under another version is a
-/// miss. Bump whenever the cached MSL's meaning changes — the output of
-/// [`naga_msl_fixup`] or the compile options — or stale MSL keeps being
-/// served for the same WGSL.
+/// miss. Bump whenever the cached MSL's meaning changes — i.e. the
+/// output of [`naga_msl_fixup`] — or stale MSL keeps being served for
+/// the same WGSL. Compile options are not part of the key: both the
+/// fresh and the cached path compile with [`compile_options`].
 const MSL_CACHE_FORMAT_VERSION: u64 = 2;
 
 /// Key of a WGSL source's cache entry: FNV-1a over
@@ -770,12 +794,15 @@ impl GpuBackend for MetalBackend {
             // Step 1: MTLLibrary from source
             let ns_src = nsstring(&msl_source);
             let mut err: *mut c_void = std::ptr::null_mut();
+            let opts = compile_options();
             let library: *mut c_void = msg_send![
                 dev as *const objc::runtime::Object,
                 newLibraryWithSource: ns_src
-                options: std::ptr::null_mut::<c_void>()
+                options: opts
                 error: &mut err
             ];
+            // The library is built; the options are no longer referenced.
+            let _: () = msg_send![obj(opts), release];
 
             if library.is_null() {
                 let msg = if !err.is_null() {
@@ -1365,12 +1392,15 @@ impl MetalBackend {
         unsafe {
             let ns_src = nsstring(msl_source);
             let mut err: *mut c_void = std::ptr::null_mut();
+            let opts = compile_options();
             let library: *mut c_void = msg_send![
                 dev as *const Object,
                 newLibraryWithSource: ns_src
-                options: std::ptr::null_mut::<c_void>()
+                options: opts
                 error: &mut err
             ];
+            // The library is built; the options are no longer referenced.
+            let _: () = msg_send![obj(opts), release];
 
             if library.is_null() {
                 let msg = if !err.is_null() {
@@ -1877,6 +1907,101 @@ fn probe(@builtin(global_invocation_id) gid: vec3<u32>) {
 
         let result: Vec<u32> = backend.read_buffer(&output).unwrap();
         assert_eq!(result, params.to_vec());
+    }
+
+    /// Kernel and samples of the Finding 3 regression: large positive
+    /// inputs (NaN with fast math), the `0.0` zone below it, and signed
+    /// tiny inputs.
+    const TANH_PROBE_WGSL: &str = r#"
+        @group(0) @binding(0) var<storage, read> input: array<f32>;
+        @group(0) @binding(1) var<storage, read_write> output: array<f32>;
+
+        @compute @workgroup_size(64)
+        fn tanh_probe(@builtin(global_invocation_id) gid: vec3<u32>) {
+            let i = gid.x;
+            if (i >= 8u) { return; }
+            output[i] = tanh(input[i]);
+        }
+    "#;
+    const TANH_PROBE_INPUT: [f32; 8] = [88.0, 44.37, 44.0, 100.0, -88.0, -44.37, 1e-30, -1e-30];
+
+    /// Dispatch `TANH_PROBE_WGSL` through `pipeline` and assert the
+    /// finite-input contract: finite, sign-preserving, within 2 bit
+    /// distances of the CPU reference.
+    fn assert_tanh_contract(backend: &MetalBackend, pipeline: &ComputePipeline) {
+        let xs = TANH_PROBE_INPUT;
+        let input = backend.create_buffer(&xs).unwrap();
+        let output = backend.create_buffer_uninit::<f32>(8).unwrap();
+        backend
+            .dispatch(pipeline, &[&input, &output], (1, 1, 1))
+            .unwrap();
+
+        let got: Vec<f32> = backend.read_buffer(&output).unwrap();
+        for (&x, &g) in xs.iter().zip(got.iter()) {
+            let expected = x.tanh();
+            assert!(g.is_finite(), "tanh({x:e}) = {g:e}: not finite");
+            assert_eq!(
+                g.is_sign_negative(),
+                expected.is_sign_negative(),
+                "tanh({x:e}) = {g:e}: sign lost (cpu {expected:e})"
+            );
+            let distance = g.to_bits().abs_diff(expected.to_bits());
+            assert!(
+                distance <= 2,
+                "tanh({x:e}) = {g:e} (0x{:08x}), cpu {expected:e} (0x{:08x}): {distance} bit distance",
+                g.to_bits(),
+                expected.to_bits()
+            );
+        }
+    }
+
+    /// Regression (Metal verification 2026-12, Finding 3): on finite
+    /// inputs `tanh` must be finite, saturate to ±1 for large `|x|`, and
+    /// keep the sign of tiny inputs. With the default compile options
+    /// Metal returned NaN for every tested `x ≥ 44.37`, `0.0` on
+    /// `x ∈ {44.0 … 44.36}`, and `+0.0` (sign lost) for `|x| ≤ 2^-25`.
+    #[test]
+    #[serial_test::serial]
+    fn tanh_is_finite_and_sign_preserving() {
+        let Some(backend) = test_device() else { return };
+        let pipeline = backend.compile("tanh_probe", TANH_PROBE_WGSL).unwrap();
+        assert_tanh_contract(&backend, &pipeline);
+    }
+
+    /// The cached-MSL path (`compile_msl`) must compile with the same
+    /// options as the WGSL path. Round 0 is a cache miss (compiled from
+    /// WGSL); round 1 is a hit, served from the file round 0 wrote.
+    #[test]
+    #[serial_test::serial]
+    fn cached_msl_keeps_the_same_compile_options() {
+        let Some(backend) = test_device() else { return };
+
+        let tmp = std::env::temp_dir().join("borsalino_compile_options_cache_test");
+        let _ = std::fs::remove_dir_all(&tmp);
+        let _guard = RestoreEnv(std::env::var_os("XDG_CACHE_HOME"));
+        unsafe { std::env::set_var("XDG_CACHE_HOME", &tmp) };
+
+        // Round 0: empty cache directory — a miss, compiled from WGSL.
+        let fresh = backend
+            .compile_cached("tanh_probe", TANH_PROBE_WGSL)
+            .unwrap();
+        assert_tanh_contract(&backend, &fresh);
+        let cached = tmp.join("borsalino").join(format!(
+            "tanh_probe_{:016x}.msl",
+            msl_cache_key(TANH_PROBE_WGSL)
+        ));
+        assert!(
+            cached.is_file(),
+            "round 0 must write the cache file round 1 reads"
+        );
+
+        // Round 1: a hit — the cached text, compiled by `compile_msl`.
+        let hit = backend
+            .compile_cached("tanh_probe", TANH_PROBE_WGSL)
+            .unwrap();
+        assert_tanh_contract(&backend, &hit);
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     // ── View-binding runtime tests (T2d-1's deferred Metal
