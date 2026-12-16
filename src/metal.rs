@@ -435,11 +435,16 @@ fn identifier(s: &str) -> &str {
 /// wraps.
 ///
 /// Only a `1 + ` directly followed by a well-formed max index is
-/// rewritten. A bare max index is not a count (naga emits one only
-/// under the `Restrict` policy, which Borsalino never selects), and a
-/// remainder that does not parse is left exactly as emitted — this
-/// pass never guesses. `translation_guards_runtime_array_lengths` is
-/// what fails loudly if a naga upgrade changes the emission.
+/// rewritten, and only at a token boundary: the character before the
+/// `1` must not be alphanumeric or `_` (the `1` in `11 +` or `v1 +`
+/// is part of another token), and the stride's digit run must end at
+/// a token boundary too — a following alphanumeric, `_`, or `.`
+/// (a numeric continuation, as in `/ 4.0`) is not naga's emission.
+/// A bare max index is not a count (naga emits one only under the
+/// `Restrict` policy, which Borsalino never selects), and a remainder
+/// that does not parse is left exactly as emitted — this pass never
+/// guesses. `translation_guards_runtime_array_lengths` is what fails
+/// loudly if a naga upgrade changes the emission.
 fn guard_empty_runtime_arrays(msl: &str) -> String {
     const COUNT_PREFIX: &str = "1 + (_buffer_sizes.size";
 
@@ -448,7 +453,18 @@ fn guard_empty_runtime_arrays(msl: &str) -> String {
     while let Some(start) = rest.find(COUNT_PREFIX) {
         out.push_str(&rest[..start]);
         let tail = &rest[start + COUNT_PREFIX.len()..];
-        match guarded_count(tail) {
+        // Token boundary BEFORE the `1`: `11 +` and `v1 +` are other
+        // tokens whose last digit happens to precede ` + (`.
+        let preceded_by_token = out
+            .chars()
+            .last()
+            .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+        let guarded = if preceded_by_token {
+            None
+        } else {
+            guarded_count(tail)
+        };
+        match guarded {
             Some((guarded, consumed)) => {
                 out.push_str("((_buffer_sizes.size");
                 out.push_str(&guarded);
@@ -477,12 +493,13 @@ fn guarded_count(tail: &str) -> Option<(String, usize)> {
     let (s, after) = decimal_digits(after)?;
     let after = after.strip_prefix(") / ")?;
     let (t, after) = decimal_digits(after)?;
-    // The stride's literal must end here: a suffix or a longer token
-    // is not naga's emission.
+    // The stride's literal must end at a token boundary: a suffix, a
+    // longer token, or a numeric continuation (`.`, as in `/ 4.0`) is
+    // not naga's emission.
     if after
         .chars()
         .next()
-        .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+        .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.')
     {
         return None;
     }
