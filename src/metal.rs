@@ -422,7 +422,9 @@ fn identifier(s: &str) -> &str {
 /// naga 27; `N` is the module-global index, `O` the array's byte offset
 /// inside its binding, `S` the element size, `T` the stride).
 /// `_buffer_sizes.sizeN` is the binding's byte size as `uint`, so for a
-/// 0-byte binding `0 - O - S` wraps and the kernel sees 2^30 elements;
+/// 0-byte binding `0 - O - S` wraps and the count comes back huge
+/// (2^30 for a bare `f32` array; 2^28 for `vec3`/`vec4`, whose size
+/// and stride differ);
 /// naga's own comment relies on WebGPU binding validation, which
 /// Borsalino does not perform. Each such count becomes
 ///
@@ -2425,10 +2427,16 @@ fn k(@builtin(global_invocation_id) id: vec3<u32>) {
     /// Through real naga output, every runtime-array length is guarded
     /// against an empty binding. naga emits `arrayLength` as
     /// `1 + (_buffer_sizes.sizeN - O - S) / T`, which wraps for a
-    /// -byte binding (its own comment relies on WebGPU binding
+    /// 0-byte binding (its own comment relies on WebGPU binding
     /// validation, which Borsalino does not perform): an empty input
-    /// looked like 2^30 elements (Metal verification 2026-12, Finding
-    /// 2). The last assertion makes a naga upgrade that changes the
+    /// looked like 2^30 elements for a bare `f32` array (2^28 for
+    /// `vec3`/`vec4`) (Metal verification 2026-12, Finding 2).
+    /// Translation-only: this fixture is not runtime validation of
+    /// struct-tail bindings — a struct with a trailing runtime array
+    /// does not currently compile on Metal at all, on develop or here,
+    /// because the pre-existing alias removal drops a typedef the
+    /// struct still references (PR #89 r1 P3; follow-up, not this PR).
+    /// The last assertion makes a naga upgrade that changes the
     /// emission fail loudly instead of silently dropping the guard.
     #[test]
     fn translation_guards_runtime_array_lengths() {

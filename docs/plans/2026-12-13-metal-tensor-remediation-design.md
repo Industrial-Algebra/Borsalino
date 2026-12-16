@@ -296,3 +296,11 @@ is running.
   operator.
 - One finding per PR; no unrelated refactoring.
 - The operator merges every PR.
+- **Struct-with-trailing-runtime-array bindings do not compile on Metal**
+  (found by PR #89's round-1 review, present on `develop` and on the PR):
+  the alias removal in `naga_msl_fixup` drops a `typedef` the struct
+  declaration still references, so `kernel ... { Block ... }` fails with
+  `unknown type name 'type_N'`. The golden struct-tail fixture added in
+  PR C is translation-only and must not be read as runtime validation.
+  Follow-up for the alias fixup; no Borsalino tensor kernel uses that
+  shape today.

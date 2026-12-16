@@ -43,7 +43,7 @@ right whenever at least one element fits (`B ≥ O + S`). For an **empty**
 binding Borsalino binds `sizeN = 0` (every dispatch path fills the sizes
 buffer from the bound buffers' byte lengths — `dispatch_ex` and
 `dispatch_v_ex` both call `bind_buffer_sizes`), so `0 - O - S` wraps and
-the kernel sees `2^30` elements. The tensor kernels then loop over them
+the count comes back huge — `2^30` for a bare `f32` array, `2^28` for `vec3`/`vec4` (size and stride differ). The tensor kernels then loop over them
 (`SUM`: `for (var i = 0u; i < arrayLength(&input); …)`), which is the
 ~78 s hang in `gpu_sum_of_empty_input_is_zero` and
 `typed_empty_contracts_match_harness_dispatched_results`.
@@ -158,3 +158,17 @@ file:
 - Branch history: after #88 merged, this branch was rebased onto
   `develop` @ `075bbaf`; the pre-rebase fix commit `cc70f67` is
   `f1e7972` after the rebase, with identical tree content.
+
+## 8. Review round 1 triage (`0d27b05`, reviewer `gpt-6.3-astra` / `high`)
+
+Six P2s and one P3, all verified; fixes on this branch:
+
+| Finding | Disposition |
+|---|---|
+| Empty case passed if the dispatch/write was skipped | Sentinel `u32::MAX` output; mutant `skip-on-empty` now fails with `left: [4294967295]` |
+| 256 threads wrote the same output word | Both dispatches use `dispatch_ex(..., (1,1,1), (1,1,1))` |
+| Hand-seeded hit masked the real miss → hit path | The production writer's parsed header and NON-EMPTY body are asserted, and `cached_msl_round_trip_serves_the_written_body` edits the written body to the identity so round 1 must return the inputs; the header-only writer mutant fails both cache tests |
+| No multi-digit global / expression-operand fixture | `translation_guards_multi_digit_global_indices` (real `size10`, exact guarded MSL); the one-digit-N mutant fails with `unguarded size10` |
+| Matcher corrupted lookalikes (`11 +`, `v1 +`, `/ 4.0`) | Token boundaries on both ends (preceding char not alphanumeric/`_`; stride not followed by alphanumeric/`_`/`.`); negatives pinned byte-for-byte, red → green |
+| Universal `2^30` claim | Scoped: `2^30` for bare `f32`, `2^28` for `vec3`/`vec4`; also restored the missing `0` in "0-byte binding" |
+| P3: struct-tail golden fixture is text-only; that shader does not compile on Metal (base and HEAD) | Pre-existing alias-removal defect, not introduced here. The fixture's doc comment now says it is translation-only; recorded as a follow-up in the design doc §9 |

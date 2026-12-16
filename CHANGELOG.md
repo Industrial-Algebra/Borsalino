@@ -383,9 +383,10 @@ verification)
 ### Fixed (borsalino) — Metal: `arrayLength` of an empty binding is 0
 
 - naga writes `arrayLength` as `1 + (_buffer_sizes.sizeN - O - S) / T`,
-  which wraps for a 0-byte binding: every kernel saw `2^30` elements in
-  an empty buffer, so reductions over empty inputs hung and the kernels'
-  `i >= arrayLength(&output)` guards never returned. Every count naga
+  which wraps for a 0-byte binding: the count came back huge — `2^30`
+  elements for a bare `f32` array (`2^28` for `vec3`/`vec4`, whose size
+  and stride differ) — so reductions over empty inputs hung and the
+  kernels' `i >= arrayLength(&output)` guards never returned. Every count naga
   emits is now guarded — `((_buffer_sizes.sizeN < (O + S)) ? 0u : …)` —
   and is identical to naga's value whenever an element fits.
   `borsalino-tensor` on Metal: `gpu_sum_of_empty_input_is_zero` and
