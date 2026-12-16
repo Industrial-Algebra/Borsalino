@@ -129,3 +129,29 @@ zero-length whole buffer, and `dispatch_ex` and `dispatch_v_ex` share
 - Correction while implementing: naga's helper is named
   `put_dynamic_array_max_index` (not `write_runtime_size`), and a bare
   max index is emitted only under the `Restrict` policy.
+
+## 7. Carried remediation from PR #88's fresh review round (2026-12-16)
+
+PR #88's fresh loop (round 1, `gpt-6.3-astra` / `medium` — the model
+override could not raise the stale agent file's pinned level; the file
+has since been re-synced to `high`) reported NOT CONVERGED with two
+findings the earlier `gpt-6.1-sol` / `medium` round had missed. #88 was
+already merged, so both land here, on this PR, which touches the same
+file:
+
+- **P2 — a cache hit was not observable.** `compile_cached` silently
+  falls back to a fresh WGSL compile when the header is missing, the
+  emitted entry is absent, or the body is empty, so
+  `cached_msl_keeps_the_same_compile_options` passed even when round 1
+  never called `compile_msl`. Reproduced by the reviewer (valid header:
+  `fresh / hit / assertions passed`; header omitted: `fresh / fresh /
+  assertions passed`) and replayed byte-identically in triage.
+  Remediated by `cached_msl_hit_serves_the_cached_text`: a valid cache
+  entry seeded with DIFFERENT semantics (`+100.0` vs the WGSL's `+2.0`)
+  must be served; a silent fallback fails by construction. Mutation
+  evidence: with the cached branch forced off, the old test still
+  passes and the new one fails.
+- **P3 — `8.8e2` for `8.8e1`** in the precise-math plan's expected
+  red-test diagnostic (`2026-12-13-metal-precise-math-plan.md:100`).
+  Reproduced: the format string prints `tanh(8.8e1) = NaN: not finite`.
+  Corrected.

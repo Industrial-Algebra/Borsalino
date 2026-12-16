@@ -2091,6 +2091,76 @@ fn probe(@builtin(global_invocation_id) gid: vec3<u32>) {
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
+    /// A cache HIT must be observable: `compile_cached` falls back to a
+    /// fresh WGSL compile whenever the header is missing, the emitted
+    /// entry is absent, or the body is empty, so a hit test that only
+    /// checks results and `is_file()` passes even when round 1 never
+    /// calls `compile_msl` (PR #88 fresh-round P2 — reproduced there:
+    /// with the header omitted, `cached_msl_keeps_the_same_compile_options`
+    /// reports `fresh / fresh / assertions passed`). This test seeds a
+    /// VALID cache entry whose body implements different semantics than
+    /// the WGSL (`+100.0` instead of `+2.0`): serving it proves the hit
+    /// compiled the cached text. A silent fallback yields the WGSL's
+    /// `+2.0` and fails here.
+    #[test]
+    #[serial_test::serial]
+    fn cached_msl_hit_serves_the_cached_text() {
+        let Some(backend) = test_device() else { return };
+        let wgsl = r#"
+@group(0) @binding(0) var<storage, read> input: array<f32>;
+@group(0) @binding(1) var<storage, read_write> output: array<f32>;
+@compute @workgroup_size(64)
+fn k(@builtin(global_invocation_id) id: vec3<u32>) {
+    if (id.x >= arrayLength(&input)) { return; }
+    output[id.x] = input[id.x] + 2.0;
+}
+"#;
+        let tmp = std::env::temp_dir().join("borsalino_cache_hit_observable_test");
+        let _ = std::fs::remove_dir_all(&tmp);
+        let dir = tmp.join("borsalino");
+        let _ = std::fs::create_dir_all(&dir);
+        let _guard = RestoreEnv(std::env::var_os("XDG_CACHE_HOME"));
+        unsafe { std::env::set_var("XDG_CACHE_HOME", &tmp) };
+
+        let seeded_msl = r#"// language: metal1.0
+#include <metal_stdlib>
+using metal::uint;
+struct _mslBufferSizes { uint size0; uint size1; };
+kernel void k(
+  uint3 gid [[thread_position_in_grid]]
+, device const float* input [[buffer(0)]]
+, device float* output [[buffer(1)]]
+, constant _mslBufferSizes& _buffer_sizes [[buffer(30)]]
+) {
+    uint i = gid.x;
+    if (i >= 4u) { return; }
+    output[i] = input[i] + 100.0;
+    return;
+}
+"#;
+        let path = dir.join(format!("k_{:016x}.msl", msl_cache_key(wgsl)));
+        std::fs::write(
+            &path,
+            format!("{}\n{}", make_sizes_header(&[0, 1], "k"), seeded_msl),
+        )
+        .unwrap();
+
+        let pipeline = backend.compile_cached("k", wgsl).unwrap();
+        let input = backend.create_buffer(&[1.0f32, 2.0, 3.0, 4.0]).unwrap();
+        let output = backend.create_buffer_uninit::<f32>(4).unwrap();
+        backend
+            .dispatch(&pipeline, &[&input, &output], (1, 1, 1))
+            .unwrap();
+        let got: Vec<f32> = backend.read_buffer(&output).unwrap();
+        assert_eq!(
+            got,
+            vec![101.0, 102.0, 103.0, 104.0],
+            "a hit must compile the CACHED text, not fall back to the WGSL (+2.0)"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
     // ── View-binding runtime tests (T2d-1's deferred Metal
     // verification — written when the self-hosted Apple Silicon runner
     // returned; these run only where a Metal device exists, and the CI
