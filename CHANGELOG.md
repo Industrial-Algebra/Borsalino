@@ -385,7 +385,7 @@ verification)
 - naga writes `arrayLength` as `1 + (_buffer_sizes.sizeN - O - S) / T`,
   which wraps for a 0-byte binding: the count came back huge — `2^30`
   elements for a bare `f32` array (`2^28` for `vec3<f32>`/`vec4<f32>`,
-  16-byte stride; `2^29` for `f16` vectors) — so reductions over empty inputs hung and the
+  16-byte stride; `2^29` for their `f16` counterparts) — so reductions over empty inputs hung and the
   kernels' `i >= arrayLength(&output)` guards never returned. Every count naga
   emits is now guarded — `((_buffer_sizes.sizeN < (O + S)) ? 0u : …)` —
   and is identical to naga's value whenever an element fits.

@@ -43,7 +43,7 @@ right whenever at least one element fits (`B ≥ O + S`). For an **empty**
 binding Borsalino binds `sizeN = 0` (every dispatch path fills the sizes
 buffer from the bound buffers' byte lengths — `dispatch_ex` and
 `dispatch_v_ex` both call `bind_buffer_sizes`), so `0 - O - S` wraps and
-the count comes back huge — `2^30` for a bare `f32` array, `2^28` for `vec3<f32>`/`vec4<f32>` (16-byte stride), `2^29` for `f16` vectors. The tensor kernels then loop over them
+the count comes back huge — `2^30` for a bare `f32` array, `2^28` for `vec3<f32>`/`vec4<f32>` (16-byte stride), `2^29` for their `f16` counterparts. The tensor kernels then loop over them
 (`SUM`: `for (var i = 0u; i < arrayLength(&input); …)`), which is the
 ~78 s hang in `gpu_sum_of_empty_input_is_zero` and
 `typed_empty_contracts_match_harness_dispatched_results`.
@@ -170,7 +170,7 @@ Six P2s and one P3, all verified; fixes on this branch:
 | Hand-seeded hit masked the real miss → hit path | The production writer's parsed header and NON-EMPTY body are asserted, and `cached_msl_round_trip_serves_the_written_body` edits the written body to the identity so round 1 must return the inputs; the header-only writer mutant fails both cache tests |
 | No multi-digit global / expression-operand fixture | `translation_guards_multi_digit_global_indices` (real `size10`, exact guarded MSL); the one-digit-N mutant fails with `unguarded size10` |
 | Matcher corrupted lookalikes (`11 +`, `v1 +`, `/ 4.0`) | Token boundaries on both ends (preceding char not alphanumeric/`_`; stride not followed by alphanumeric/`_`/`.`); negatives pinned byte-for-byte, red → green |
-| Universal `2^30` claim | Scoped: `2^30` for bare `f32`, `2^28` for `vec3<f32>`/`vec4<f32>` (16-byte stride), `2^29` for `f16` vectors; also restored the missing `0` in "0-byte binding" |
+| Universal `2^30` claim | Scoped: `2^30` for bare `f32`, `2^28` for `vec3<f32>`/`vec4<f32>` (16-byte stride), `2^29` for their `f16` counterparts; also restored the missing `0` in "0-byte binding" |
 | P3: struct-tail golden fixture is text-only; that shader does not compile on Metal (base and HEAD) | Pre-existing alias-removal defect, not introduced here. The fixture's doc comment now says it is translation-only; recorded as a follow-up in the design doc §9 |
 
 ## 9. Review round 2 triage (`c424666`, reviewer `gpt-6.3-astra` / `high`)
@@ -180,6 +180,21 @@ Two P2s and two P3s, all verified; fixes on this branch:
 | Finding | Disposition |
 |---|---|
 | Left boundary accepted the last digit of a float (`4.1`, `.1`, `1e+1`, `1e-1`) | Negatives added red, then the left reject set gained `.`, `+`, `-` (decimal point and exponent signs are numeric continuations). Real naga emission rejects no count: binary operators are space-separated, unary operands parenthesised. Red → green |
-| `2^28` vector example needed a component type | `vec3<f32>`/`vec4<f32>` named, 16-byte stride stated; `2^29` for `f16` vectors recorded. Corrected in the CHANGELOG, both doc comments, and this plan |
+| `2^28` vector example needed a component type | `vec3<f32>`/`vec4<f32>` named, 16-byte stride stated; `2^29` for their `f16` counterparts recorded. Corrected in the CHANGELOG, both doc comments, and this plan |
 | Multi-digit fixture missed a 9↔10 transposition | `a10` now has a distinct element layout (`vec4<f32>`, 16); the transposition mutant fails with `unguarded size10 with element size 16`. Restored tree re-verified |
 | Follow-up landed under §10, not the cited §9 | Moved into §9 (Risks and open decisions), before the §10 heading |
+
+## 10. Review round 3 — CONVERGED (`46edd1e`, reviewer `gpt-6.3-astra` / `high`)
+
+0 P1 / 0 P2 / 1 P3. All four round-2 dispositions verified fixed by the
+reviewer; 19 real naga counts guarded, 84 synthetic boundary cases
+passed; the 9↔10 and 3↔4 transposition mutants failed. The surviving
+same-layout swap (8↔9) is an oracle limitation, not a production
+numbering error.
+
+- **P3 — `f16` vector widths:** `vec2<f16>` (size 4, stride 4) wraps to
+  `2^30` like the 4-byte scalar case; `2^29` applies only to
+  `vec3<f16>`/`vec4<f16>`. Verified arithmetically
+  (`1 + ((0 - O - S) mod 2^32) / T`) against the reviewer's recorded
+  layouts. The example now says "their `f16` counterparts", tying the
+  `2^29` figure to the vec3/vec4 widths.
