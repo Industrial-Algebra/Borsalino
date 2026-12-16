@@ -2528,6 +2528,13 @@ fn probe() {
             "11 + (_buffer_sizes.size0 - 0 - 4) / 4",
             "v1 + (_buffer_sizes.size0 - 0 - 4) / 4",
             "1 + (_buffer_sizes.size0 - 0 - 4) / 4.0",
+            // Numeric continuations on the LEFT (PR #89 r2 P2): the `1`
+            // in `4.1`, `.1`, `1e+1`, `1e-1` is part of a float literal,
+            // not a count.
+            "4.1 + (_buffer_sizes.size0 - 0 - 4) / 4",
+            ".1 + (_buffer_sizes.size0 - 0 - 4) / 4",
+            "1e+1 + (_buffer_sizes.size0 - 0 - 4) / 4",
+            "1e-1 + (_buffer_sizes.size0 - 0 - 4) / 4",
         ];
         for text in untouched {
             assert_eq!(guard_empty_runtime_arrays(text), text, "{text}");
@@ -2539,16 +2546,21 @@ fn probe() {
     /// arrays naga emits `size10`, and the guard must apply there too —
     /// a mutant rejecting multi-digit indices survived the whole suite
     /// before this fixture, and an empty `array<f32>` at `size10` then
-    /// read back `1073741824` instead of `0`. The assertions are the
-    /// exact guarded MSL, not merely the absence of the old spelling.
+    /// read back `1073741824` instead of `0`. `a10` has a DISTINCT
+    /// element layout (`vec4<f32>`, 16-byte size and stride): a mutant
+    /// transposing members 9 and 10 left both guarded strings present
+    /// while computing the wrong length (PR #89 r2 P3), so each
+    /// assertion ties the member to its own layout. The assertions are
+    /// the exact guarded MSL, not merely the absence of the old spelling.
     #[test]
     fn translation_guards_multi_digit_global_indices() {
         let mut wgsl = String::new();
-        for i in 0..11 {
+        for i in 0..10 {
             wgsl.push_str(&format!(
                 "@group(0) @binding({i}) var<storage, read> a{i}: array<f32>;\n"
             ));
         }
+        wgsl.push_str("@group(0) @binding(10) var<storage, read> a10: array<vec4<f32>>;\n");
         wgsl.push_str(
             "@group(0) @binding(11) var<storage, read_write> out: array<u32>;\n\
              @compute @workgroup_size(1)\n\
@@ -2561,12 +2573,12 @@ fn probe() {
 
         let t = translate_wgsl("probe", &wgsl).unwrap();
         let msl = t.msl;
-        for member in ["size10", "size0"] {
+        for (member, size) in [("size10", 16), ("size0", 4)] {
             assert!(
                 msl.contains(&format!(
-                    "((_buffer_sizes.{member} < (0 + 4)) ? 0u : 1 + (_buffer_sizes.{member} - 0 - 4) / 4)"
+                    "((_buffer_sizes.{member} < (0 + {size})) ? 0u : 1 + (_buffer_sizes.{member} - 0 - {size}) / {size})"
                 )),
-                "unguarded {member}:\n{msl}"
+                "unguarded {member} with element size {size}:\n{msl}"
             );
         }
         let unguarded = msl
