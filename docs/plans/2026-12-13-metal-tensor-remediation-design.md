@@ -288,14 +288,6 @@ is running.
   and its tests exist only on macOS. Expose the translation module to
   non-macOS test builds so the Linux CI jobs execute them.
 
-## 10. Standing rules
-
-- TDD for every change: a failing test first, watched fail, then the
-  smallest change that makes it pass (`ia-coding-standards`).
-- No bound widened, no test skipped, no seam re-classified without the
-  operator.
-- One finding per PR; no unrelated refactoring.
-- The operator merges every PR.
 - **Struct-with-trailing-runtime-array bindings do not compile on Metal**
   (found by PR #89's round-1 review, present on `develop` and on the PR):
   the alias removal in `naga_msl_fixup` drops a `typedef` the struct
@@ -304,3 +296,12 @@ is running.
   PR C is translation-only and must not be read as runtime validation.
   Follow-up for the alias fixup; no Borsalino tensor kernel uses that
   shape today.
+
+## 10. Standing rules
+
+- TDD for every change: a failing test first, watched fail, then the
+  smallest change that makes it pass (`ia-coding-standards`).
+- No bound widened, no test skipped, no seam re-classified without the
+  operator.
+- One finding per PR; no unrelated refactoring.
+- The operator merges every PR.
