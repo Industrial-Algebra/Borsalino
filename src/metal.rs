@@ -437,11 +437,17 @@ fn identifier(s: &str) -> &str {
 /// wraps.
 ///
 /// Only a `1 + ` directly followed by a well-formed max index is
-/// rewritten, and only at a token boundary: the character before the
-/// `1` must not be alphanumeric or `_` (the `1` in `11 +` or `v1 +`
-/// is part of another token), and the stride's digit run must end at
-/// a token boundary too — a following alphanumeric, `_`, or `.`
-/// (a numeric continuation, as in `/ 4.0`) is not naga's emission.
+/// rewritten, and only at a token boundary. On the left, the `1` must
+/// not continue another token: the preceding character must not be
+/// alphanumeric, `_`, `.`, `+`, or `-` — the `1` in `11 +` or `v1 +`
+/// belongs to another token, and in `4.1 +`, `.1 +`, `1e+1 +`,
+/// `1e-1 +` it belongs to a float literal. (Real naga emission only
+/// places a count at the start of input or after whitespace or a
+/// delimiter; binary operators are space-separated and unary operands
+/// parenthesised, so excluding `+`/`-` rejects no real count.) The
+/// stride's digit run must also end at a token boundary — a following
+/// alphanumeric, `_`, or `.` (a numeric continuation, as in `/ 4.0`)
+/// is not naga's emission.
 /// A bare max index is not a count (naga emits one only under the
 /// `Restrict` policy, which Borsalino never selects), and a remainder
 /// that does not parse is left exactly as emitted — this pass never
@@ -456,11 +462,13 @@ fn guard_empty_runtime_arrays(msl: &str) -> String {
         out.push_str(&rest[..start]);
         let tail = &rest[start + COUNT_PREFIX.len()..];
         // Token boundary BEFORE the `1`: `11 +` and `v1 +` are other
-        // tokens whose last digit happens to precede ` + (`.
+        // tokens whose last digit happens to precede ` + (`, and in
+        // `4.1 +`, `.1 +`, `1e+1 +`, `1e-1 +` the `1` continues a float
+        // literal (`.` and exponent signs are numeric continuations).
         let preceded_by_token = out
             .chars()
             .last()
-            .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+            .is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '+' | '-'));
         let guarded = if preceded_by_token {
             None
         } else {
