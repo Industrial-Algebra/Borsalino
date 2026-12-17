@@ -210,6 +210,18 @@ runtime on the self-hosted Mac, and that the runner cannot execute two GPU
 jobs concurrently (`serial_test::serial` is process-local; the runner's
 concurrency must be 1, or the step takes a cross-process lock).
 
+*Outcome (2026-12-17, PR C merged at `3eff8df`).* The step runs
+`cargo test -p borsalino-tensor --features gpu -- --skip
+gpu_gelu_tanh_matches_cpu_within_measured_seams`: **one test excluded by
+name**, by operator decision (2026-12-17, option 1), with a comment in the
+workflow naming the residual and pointing here and to PR #87's record. The
+`gelu_tanh` residual itself is resolved later by the tensor owners, not by
+this program. Measured on `develop @ 3eff8df`: the exact gate command exits
+0 in **22 s** (all suites including `gpu_perf`; `gpu_l3` 12 passed + 1
+filtered out). Serialization verified on Hantaro: ONE `Runner.Listener`
+(one job at a time), cargo's sequential test targets, and `serial_test`
+within each process — no cross-process lock needed.
+
 **PR E.** `docs/verif/2026-12-XX-metal-tensor-remediation-verification.md` on
 a `verif/*` branch: the full gate matrix (six suites, `gpu_perf`, CPU door,
 root Metal) at the post-fix `develop` HEAD; the seam table with every row now
