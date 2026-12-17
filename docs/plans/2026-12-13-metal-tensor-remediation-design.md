@@ -193,8 +193,10 @@ validation).
    instead of silently dropping the guard.
 2. *GPU regression:* `out[0] = arrayLength(&xs)` with an empty `xs` expects
    `0`; with five elements expects `5`. The red test writes only the length
-   (it never indexes `xs`), so it fails fast rather than hanging ~78 s. A
-   zero-length *view* case covers the `dispatch_v_ex` path.
+   (it never indexes `xs`), so it fails fast rather than hanging ~78 s. The
+   empty binding is a zero-length whole *buffer*: a zero-length *view* is
+   rejected by the substrate by design (`GpuBuffer::view`), and
+   `dispatch_ex` and `dispatch_v_ex` share `bind_buffer_sizes`.
 3. *Integration:* `gpu_sum_of_empty_input_is_zero` (`gpu_l1`) and
    `typed_empty_contracts_match_harness_dispatched_results` (`gpu_typed`)
    pass without the hang.
@@ -285,6 +287,15 @@ is running.
   `cfg(all(feature = "metal", target_os = "macos"))`, so `translate_wgsl`
   and its tests exist only on macOS. Expose the translation module to
   non-macOS test builds so the Linux CI jobs execute them.
+
+- **Struct-with-trailing-runtime-array bindings do not compile on Metal**
+  (found by PR #89's round-1 review, present on `develop` and on the PR):
+  the alias removal in `naga_msl_fixup` drops a `typedef` the struct
+  declaration still references, so `kernel ... { Block ... }` fails with
+  `unknown type name 'type_N'`. The golden struct-tail fixture added in
+  PR C is translation-only and must not be read as runtime validation.
+  Follow-up for the alias fixup; no Borsalino tensor kernel uses that
+  shape today.
 
 ## 10. Standing rules
 

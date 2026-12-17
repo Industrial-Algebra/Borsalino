@@ -97,7 +97,7 @@ test` at a time; no review moment while GPU work runs.
 **Step 2: Run it to verify it fails**
 
 Run: `BORSALINO_REQUIRE_METAL=1 cargo test --features metal tanh_is_finite`
-Expected: FAIL — `tanh(8.8e2) = NaN: not finite`.
+Expected: FAIL — `tanh(8.8e1) = NaN: not finite`.
 
 **Step 3: Commit** — `test(metal): tanh returns NaN on finite inputs (Finding 3)`.
 

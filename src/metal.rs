@@ -237,7 +237,7 @@ fn msl_cache_dir() -> std::path::PathBuf {
 /// output of [`naga_msl_fixup`] — or stale MSL keeps being served for
 /// the same WGSL. Compile options are not part of the key: both the
 /// fresh and the cached path compile with [`compile_options`].
-const MSL_CACHE_FORMAT_VERSION: u64 = 2;
+const MSL_CACHE_FORMAT_VERSION: u64 = 3;
 
 /// Key of a WGSL source's cache entry: FNV-1a over
 /// [`MSL_CACHE_FORMAT_VERSION`] and the source bytes.
@@ -297,7 +297,8 @@ fn sizes_buffer_bindings(module: &naga::Module) -> Vec<u32> {
 /// `device const <T>* name` / `device <T>* name`, carrying naga's own
 /// element-type name from the typedef; an alias with no recorded typedef
 /// is left exactly as emitted. It also normalises `metal::uint3` to
-/// `uint3` and drops empty structs.
+/// `uint3`, drops empty structs, and guards every runtime-array count
+/// against an empty binding ([`guard_empty_runtime_arrays`]).
 ///
 /// The rewrite exists because the reference-to-array form was reported to
 /// crash pipeline creation on Metal 3. It must never change a binding's
@@ -355,7 +356,7 @@ fn naga_msl_fixup(msl: &str) -> String {
         out.push('\n');
     }
 
-    out
+    guard_empty_runtime_arrays(&out)
 }
 
 fn fix_device_line(
@@ -410,6 +411,120 @@ fn identifier(s: &str) -> &str {
         .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
         .unwrap_or(s.len());
     &s[..end]
+}
+
+/// Guard every runtime-array **count** naga emitted against an empty
+/// binding (Metal verification 2026-12, Finding 2).
+///
+/// naga writes `arrayLength(&a)` — and its pre-access bounds check —
+/// as `1 + ` followed by the array's max index
+/// `(_buffer_sizes.sizeN - O - S) / T` (`put_dynamic_array_max_index`,
+/// naga 27; `N` is the module-global index, `O` the array's byte offset
+/// inside its binding, `S` the element size, `T` the stride).
+/// `_buffer_sizes.sizeN` is the binding's byte size as `uint`, so for a
+/// 0-byte binding `0 - O - S` wraps and the count comes back huge
+/// (2^30 for a bare `f32` array; 2^28 for
+/// `vec3<f32>`/`vec4<f32>`, whose stride is 16; 2^29 for their `f16`
+/// counterparts);
+/// naga's own comment relies on WebGPU binding validation, which
+/// Borsalino does not perform. Each such count becomes
+///
+/// ```text
+/// ((_buffer_sizes.sizeN < (O + S)) ? 0u : 1 + (_buffer_sizes.sizeN - O - S) / T)
+/// ```
+///
+/// which is naga's value whenever at least one element fits, and `0`
+/// below that. The comparison runs before any subtraction, so nothing
+/// wraps.
+///
+/// Only a `1 + ` directly followed by a well-formed max index is
+/// rewritten, and only at a token boundary. On the left, the `1` must
+/// not continue another token: the preceding character must not be
+/// alphanumeric, `_`, `.`, `+`, or `-` — the `1` in `11 +` or `v1 +`
+/// belongs to another token, and in `4.1 +`, `.1 +`, `1e+1 +`,
+/// `1e-1 +` it belongs to a float literal. (Real naga emission only
+/// places a count at the start of input or after whitespace or a
+/// delimiter; binary operators are space-separated and unary operands
+/// parenthesised, so excluding `+`/`-` rejects no real count.) The
+/// stride's digit run must also end at a token boundary — a following
+/// alphanumeric, `_`, or `.` (a numeric continuation, as in `/ 4.0`)
+/// is not naga's emission.
+/// A bare max index is not a count (naga emits one only under the
+/// `Restrict` policy, which Borsalino never selects), and a remainder
+/// that does not parse is left exactly as emitted — this pass never
+/// guesses. `translation_guards_runtime_array_lengths` is what fails
+/// loudly if a naga upgrade changes the emission.
+fn guard_empty_runtime_arrays(msl: &str) -> String {
+    const COUNT_PREFIX: &str = "1 + (_buffer_sizes.size";
+
+    let mut out = String::with_capacity(msl.len());
+    let mut rest = msl;
+    while let Some(start) = rest.find(COUNT_PREFIX) {
+        out.push_str(&rest[..start]);
+        let tail = &rest[start + COUNT_PREFIX.len()..];
+        // Token boundary BEFORE the `1`: `11 +` and `v1 +` are other
+        // tokens whose last digit happens to precede ` + (`, and in
+        // `4.1 +`, `.1 +`, `1e+1 +`, `1e-1 +` the `1` continues a float
+        // literal (`.` and exponent signs are numeric continuations).
+        let preceded_by_token = out
+            .chars()
+            .last()
+            .is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '+' | '-'));
+        let guarded = if preceded_by_token {
+            None
+        } else {
+            guarded_count(tail)
+        };
+        match guarded {
+            Some((guarded, consumed)) => {
+                out.push_str("((_buffer_sizes.size");
+                out.push_str(&guarded);
+                out.push(')');
+                rest = &tail[consumed..];
+            }
+            None => {
+                out.push_str(COUNT_PREFIX);
+                rest = tail;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// `N - O - S) / T` (the text naga writes after
+/// `1 + (_buffer_sizes.size`) → the guarded remainder (it repeats the
+/// four numbers, so it is owned) and how much of `tail` it replaces.
+/// Anything else is `None`.
+fn guarded_count(tail: &str) -> Option<(String, usize)> {
+    let (n, after) = decimal_digits(tail)?;
+    let after = after.strip_prefix(" - ")?;
+    let (o, after) = decimal_digits(after)?;
+    let after = after.strip_prefix(" - ")?;
+    let (s, after) = decimal_digits(after)?;
+    let after = after.strip_prefix(") / ")?;
+    let (t, after) = decimal_digits(after)?;
+    // The stride's literal must end at a token boundary: a suffix, a
+    // longer token, or a numeric continuation (`.`, as in `/ 4.0`) is
+    // not naga's emission.
+    if after
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.')
+    {
+        return None;
+    }
+    Some((
+        format!("{n} < ({o} + {s})) ? 0u : 1 + (_buffer_sizes.size{n} - {o} - {s}) / {t}"),
+        tail.len() - after.len(),
+    ))
+}
+
+/// Leading run of ASCII decimal digits → `(digits, remainder)`; `None`
+/// when there is none.
+fn decimal_digits(s: &str) -> Option<(&str, &str)> {
+    let end = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
+    (end > 0).then(|| (&s[..end], &s[end..]))
 }
 
 // ═══════════════════════════════════════════════════════════════════
@@ -1994,12 +2109,149 @@ fn probe(@builtin(global_invocation_id) gid: vec3<u32>) {
             cached.is_file(),
             "round 0 must write the cache file round 1 reads"
         );
+        // The written file must be a complete entry: a header-only
+        // write leaves a valid header and an empty body, and every
+        // result still passed because the reader fell back to a fresh
+        // compile (PR #89 r1 P2).
+        let text = std::fs::read_to_string(&cached).unwrap();
+        let (_sizes, emitted, body) =
+            split_sizes_header(&text).expect("round 0 writes a sizes header");
+        assert_eq!(emitted, Some("tanh_probe"));
+        assert!(
+            !body.is_empty(),
+            "round 0 must write a BODY, not just a header"
+        );
 
         // Round 1: a hit — the cached text, compiled by `compile_msl`.
         let hit = backend
             .compile_cached("tanh_probe", TANH_PROBE_WGSL)
             .unwrap();
         assert_tanh_contract(&backend, &hit);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// A cache HIT must be observable: `compile_cached` falls back to a
+    /// fresh WGSL compile whenever the header is missing, the emitted
+    /// entry is absent, or the body is empty, so a hit test that only
+    /// checks results and `is_file()` passes even when round 1 never
+    /// calls `compile_msl` (PR #88 fresh-round P2 — reproduced there:
+    /// with the header omitted, `cached_msl_keeps_the_same_compile_options`
+    /// reports `fresh / fresh / assertions passed`). This test seeds a
+    /// VALID cache entry whose body implements different semantics than
+    /// the WGSL (`+100.0` instead of `+2.0`): serving it proves the hit
+    /// compiled the cached text. A silent fallback yields the WGSL's
+    /// `+2.0` and fails here.
+    #[test]
+    #[serial_test::serial]
+    fn cached_msl_hit_serves_the_cached_text() {
+        let Some(backend) = test_device() else { return };
+        let wgsl = r#"
+@group(0) @binding(0) var<storage, read> input: array<f32>;
+@group(0) @binding(1) var<storage, read_write> output: array<f32>;
+@compute @workgroup_size(64)
+fn k(@builtin(global_invocation_id) id: vec3<u32>) {
+    if (id.x >= arrayLength(&input)) { return; }
+    output[id.x] = input[id.x] + 2.0;
+}
+"#;
+        let tmp = std::env::temp_dir().join("borsalino_cache_hit_observable_test");
+        let _ = std::fs::remove_dir_all(&tmp);
+        let dir = tmp.join("borsalino");
+        let _ = std::fs::create_dir_all(&dir);
+        let _guard = RestoreEnv(std::env::var_os("XDG_CACHE_HOME"));
+        unsafe { std::env::set_var("XDG_CACHE_HOME", &tmp) };
+
+        let seeded_msl = r#"// language: metal1.0
+#include <metal_stdlib>
+using metal::uint;
+struct _mslBufferSizes { uint size0; uint size1; };
+kernel void k(
+  uint3 gid [[thread_position_in_grid]]
+, device const float* input [[buffer(0)]]
+, device float* output [[buffer(1)]]
+, constant _mslBufferSizes& _buffer_sizes [[buffer(30)]]
+) {
+    uint i = gid.x;
+    if (i >= 4u) { return; }
+    output[i] = input[i] + 100.0;
+    return;
+}
+"#;
+        let path = dir.join(format!("k_{:016x}.msl", msl_cache_key(wgsl)));
+        std::fs::write(
+            &path,
+            format!("{}\n{}", make_sizes_header(&[0, 1], "k"), seeded_msl),
+        )
+        .unwrap();
+
+        let pipeline = backend.compile_cached("k", wgsl).unwrap();
+        let input = backend.create_buffer(&[1.0f32, 2.0, 3.0, 4.0]).unwrap();
+        let output = backend.create_buffer_uninit::<f32>(4).unwrap();
+        backend
+            .dispatch(&pipeline, &[&input, &output], (1, 1, 1))
+            .unwrap();
+        let got: Vec<f32> = backend.read_buffer(&output).unwrap();
+        assert_eq!(
+            got,
+            vec![101.0, 102.0, 103.0, 104.0],
+            "a hit must compile the CACHED text, not fall back to the WGSL (+2.0)"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// The REAL writer-to-reader round trip, made observable (PR #89
+    /// r1 P2): `cached_msl_hit_serves_the_cached_text` seeds its own
+    /// file, which covers the reader but not the production writer.
+    /// Here round 0 is the production writer; its body is then edited
+    /// to different semantics (`metal::tanh(` → `(`, the identity), so
+    /// round 1 must return the INPUTS, not their tanh — proving the
+    /// hit compiled the file the production writer wrote.
+    #[test]
+    #[serial_test::serial]
+    fn cached_msl_round_trip_serves_the_written_body() {
+        let Some(backend) = test_device() else { return };
+        let tmp = std::env::temp_dir().join("borsalino_cache_round_trip_test");
+        let _ = std::fs::remove_dir_all(&tmp);
+        let _guard = RestoreEnv(std::env::var_os("XDG_CACHE_HOME"));
+        unsafe { std::env::set_var("XDG_CACHE_HOME", &tmp) };
+
+        let fresh = backend
+            .compile_cached("tanh_probe", TANH_PROBE_WGSL)
+            .unwrap();
+        assert_tanh_contract(&backend, &fresh);
+        let cached = tmp.join("borsalino").join(format!(
+            "tanh_probe_{:016x}.msl",
+            msl_cache_key(TANH_PROBE_WGSL)
+        ));
+        let text = std::fs::read_to_string(&cached).expect("round 0 writes the cache");
+        let (_sizes, emitted, body) =
+            split_sizes_header(&text).expect("the writer emits a sizes header");
+        assert_eq!(emitted, Some("tanh_probe"));
+        assert!(
+            !body.is_empty(),
+            "a header-only write is a round-trip failure"
+        );
+
+        let edited = text.replace("metal::tanh(", "(");
+        assert_ne!(edited, text, "the cached body must contain metal::tanh(");
+        std::fs::write(&cached, edited).unwrap();
+
+        let hit = backend
+            .compile_cached("tanh_probe", TANH_PROBE_WGSL)
+            .unwrap();
+        let input = backend.create_buffer(&TANH_PROBE_INPUT).unwrap();
+        let output = backend.create_buffer_uninit::<f32>(8).unwrap();
+        backend
+            .dispatch(&hit, &[&input, &output], (1, 1, 1))
+            .unwrap();
+        let got: Vec<f32> = backend.read_buffer(&output).unwrap();
+        assert_eq!(
+            got,
+            TANH_PROBE_INPUT.to_vec(),
+            "round 1 must serve the written (edited) body, not a fresh WGSL compile"
+        );
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
@@ -2164,6 +2416,271 @@ fn k(@builtin(global_invocation_id) id: vec3<u32>) {
         let p = match pipeline {
             Ok(p) => p,
             Err(e) => panic!("a pre-version cache must be a miss, never served: {e:?}"),
+        };
+        let input = backend.create_buffer(&[1.0f32, 2.0, 3.0, 4.0]).unwrap();
+        let output = backend.create_buffer_uninit::<f32>(4).unwrap();
+        backend.dispatch(&p, &[&input, &output], (1, 1, 1)).unwrap();
+        let got: Vec<f32> = backend.read_buffer(&output).unwrap();
+        assert_eq!(got, vec![3.0, 4.0, 5.0, 6.0]);
+
+        let fresh = dir.join(format!("k_{:016x}.msl", msl_cache_key(wgsl)));
+        assert!(fresh.is_file(), "cache rewritten at the versioned key");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    // ═══════════════════════════════════════════════════════════════
+    // Finding 2 — `arrayLength` of an empty binding
+    // ═══════════════════════════════════════════════════════════════
+
+    /// Through real naga output, every runtime-array length is guarded
+    /// against an empty binding. naga emits `arrayLength` as
+    /// `1 + (_buffer_sizes.sizeN - O - S) / T`, which wraps for a
+    /// 0-byte binding (its own comment relies on WebGPU binding
+    /// validation, which Borsalino does not perform): an empty input
+    /// looked like 2^30 elements for a bare `f32` array (2^28 for
+    /// `vec3<f32>`/`vec4<f32>`, 16-byte stride; 2^29 for their `f16`
+    /// counterparts) (Metal verification 2026-12, Finding 2).
+    /// Translation-only: this fixture is not runtime validation of
+    /// struct-tail bindings — a struct with a trailing runtime array
+    /// does not currently compile on Metal at all, on develop or here,
+    /// because the pre-existing alias removal drops a typedef the
+    /// struct still references (PR #89 r1 P3; follow-up, not this PR).
+    /// The last assertion makes a naga upgrade that changes the
+    /// emission fail loudly instead of silently dropping the guard.
+    #[test]
+    fn translation_guards_runtime_array_lengths() {
+        let wgsl = r#"
+struct Block { prefix: u32, tail: array<vec4<f32>>, };
+@group(0) @binding(0) var<storage, read> xs: array<f32>;
+@group(0) @binding(1) var<storage, read> block: Block;
+@group(0) @binding(2) var<storage, read_write> out: array<u32>;
+
+@compute @workgroup_size(1)
+fn probe() {
+    let a = arrayLength(&xs);
+    let b = arrayLength(&block.tail);
+    if (a + b > 0u) { out[0] = a + b; }
+}
+"#;
+        let t = translate_wgsl("probe", wgsl).unwrap();
+        let msl = t.msl;
+        // Bare `array<f32>`: global 0, offset 0, element 4, stride 4.
+        assert!(
+            msl.contains(
+                "((_buffer_sizes.size0 < (0 + 4)) ? 0u : 1 + (_buffer_sizes.size0 - 0 - 4) / 4)"
+            ),
+            "unguarded bare-array length:\n{msl}"
+        );
+        // `Block.tail` (`array<vec4<f32>>` at offset 16): global 1,
+        // element 16, stride 16.
+        assert!(
+            msl.contains(
+                "((_buffer_sizes.size1 < (16 + 16)) ? 0u : 1 + (_buffer_sizes.size1 - 16 - 16) / 16)"
+            ),
+            "unguarded struct-tail length:\n{msl}"
+        );
+        let unguarded = msl
+            .match_indices("1 + (_buffer_sizes.")
+            .filter(|(i, _)| !msl[..*i].ends_with("? 0u : "))
+            .count();
+        assert_eq!(unguarded, 0, "an unguarded length survived:\n{msl}");
+    }
+
+    /// The pass rewrites only `1 + ` followed by a well-formed max
+    /// index — in either shape naga emits — and leaves the rest of the
+    /// line exactly as emitted.
+    #[test]
+    fn empty_binding_guard_rewrites_only_counts() {
+        // `arrayLength`, not `is_scoped`: naga's own parens wrap the guard.
+        assert_eq!(
+            guard_empty_runtime_arrays("    if (a > (1 + (_buffer_sizes.size3 - 8 - 12) / 16)) {"),
+            "    if (a > (((_buffer_sizes.size3 < (8 + 12)) ? 0u : 1 + (_buffer_sizes.size3 - 8 - 12) / 16))) {"
+        );
+        // `arrayLength`, `is_scoped`: no naga parens — the guard supplies its own.
+        assert_eq!(
+            guard_empty_runtime_arrays("    foo(1 + (_buffer_sizes.size0 - 0 - 4) / 4, x);"),
+            "    foo(((_buffer_sizes.size0 < (0 + 4)) ? 0u : 1 + (_buffer_sizes.size0 - 0 - 4) / 4), x);"
+        );
+        // Two counts on one line.
+        assert_eq!(
+            guard_empty_runtime_arrays(
+                "(1 + (_buffer_sizes.size1 - 16 - 16) / 16) + (1 + (_buffer_sizes.size2 - 0 - 4) / 4)"
+            ),
+            "(((_buffer_sizes.size1 < (16 + 16)) ? 0u : 1 + (_buffer_sizes.size1 - 16 - 16) / 16)) + (((_buffer_sizes.size2 < (0 + 4)) ? 0u : 1 + (_buffer_sizes.size2 - 0 - 4) / 4))"
+        );
+        // A bare max index is not a count.
+        let bare = "    b[min(unsigned(i), (_buffer_sizes.size0 - 0 - 4) / 4)]";
+        assert_eq!(guard_empty_runtime_arrays(bare), bare);
+        // Text with no count is returned unchanged.
+        assert_eq!(
+            guard_empty_runtime_arrays("kernel void k() {}\n"),
+            "kernel void k() {}\n"
+        );
+    }
+
+    /// A remainder that does not parse as naga's max index is left
+    /// exactly as emitted — the pass never guesses.
+    #[test]
+    fn empty_binding_guard_leaves_unknown_shapes_alone() {
+        let untouched = [
+            "1 + (_buffer_sizes.size0 - x - 4) / 4", // non-literal offset
+            "1 + (_buffer_sizes.size - 0 - 4) / 4",  // no member index
+            "1 + (_buffer_sizes.size0 - 0 - 4)",     // no division
+            "1 + (_buffer_sizes.size0 - 0 - 4) / 4u", // suffixed stride
+            "1 + (_buffer_sizes.size0 - 0 - 4) / ",  // no stride
+            "1 + (_buffer_sizes.size0x - 0 - 4) / 4", // malformed member
+            "1 + _buffer_sizes.size0",
+            "1 + (other.size0 - 0 - 4) / 4",
+            // Token boundaries (PR #89 r1 P2): the last digit of another
+            // token is not the count's `1`, and a decimal point is a
+            // numeric continuation, not a token boundary.
+            "11 + (_buffer_sizes.size0 - 0 - 4) / 4",
+            "v1 + (_buffer_sizes.size0 - 0 - 4) / 4",
+            "1 + (_buffer_sizes.size0 - 0 - 4) / 4.0",
+            // Numeric continuations on the LEFT (PR #89 r2 P2): the `1`
+            // in `4.1`, `.1`, `1e+1`, `1e-1` is part of a float literal,
+            // not a count.
+            "4.1 + (_buffer_sizes.size0 - 0 - 4) / 4",
+            ".1 + (_buffer_sizes.size0 - 0 - 4) / 4",
+            "1e+1 + (_buffer_sizes.size0 - 0 - 4) / 4",
+            "1e-1 + (_buffer_sizes.size0 - 0 - 4) / 4",
+        ];
+        for text in untouched {
+            assert_eq!(guard_empty_runtime_arrays(text), text, "{text}");
+        }
+    }
+
+    /// Multi-digit global indices, and a count used as an operand of a
+    /// larger expression (PR #89 r1 P2): with ten preceding runtime
+    /// arrays naga emits `size10`, and the guard must apply there too —
+    /// a mutant rejecting multi-digit indices survived the whole suite
+    /// before this fixture, and an empty `array<f32>` at `size10` then
+    /// read back `1073741824` instead of `0`. `a10` has a DISTINCT
+    /// element layout (`vec4<f32>`, 16-byte size and stride): a mutant
+    /// transposing members 9 and 10 left both guarded strings present
+    /// while computing the wrong length (PR #89 r2 P3), so each
+    /// assertion ties the member to its own layout. The assertions are
+    /// the exact guarded MSL, not merely the absence of the old spelling.
+    #[test]
+    fn translation_guards_multi_digit_global_indices() {
+        let mut wgsl = String::new();
+        for i in 0..10 {
+            wgsl.push_str(&format!(
+                "@group(0) @binding({i}) var<storage, read> a{i}: array<f32>;\n"
+            ));
+        }
+        wgsl.push_str("@group(0) @binding(10) var<storage, read> a10: array<vec4<f32>>;\n");
+        wgsl.push_str(
+            "@group(0) @binding(11) var<storage, read_write> out: array<u32>;\n\
+             @compute @workgroup_size(1)\n\
+             fn probe() {\n    let n = arrayLength(&a10) * 2u",
+        );
+        for i in 0..10 {
+            wgsl.push_str(&format!(" + arrayLength(&a{i})"));
+        }
+        wgsl.push_str(";\n    if (n > 0u) { out[0] = n; }\n}\n");
+
+        let t = translate_wgsl("probe", &wgsl).unwrap();
+        let msl = t.msl;
+        for (member, size) in [("size10", 16), ("size0", 4)] {
+            assert!(
+                msl.contains(&format!(
+                    "((_buffer_sizes.{member} < (0 + {size})) ? 0u : 1 + (_buffer_sizes.{member} - 0 - {size}) / {size})"
+                )),
+                "unguarded {member} with element size {size}:\n{msl}"
+            );
+        }
+        let unguarded = msl
+            .match_indices("1 + (_buffer_sizes.")
+            .filter(|(i, _)| !msl[..*i].ends_with("? 0u : "))
+            .count();
+        assert_eq!(unguarded, 0, "an unguarded length survived:\n{msl}");
+    }
+
+    /// The GPU-side contract (Finding 2): `arrayLength` of an empty
+    /// binding is `0`, and is unchanged for a non-empty one. The kernel
+    /// writes only the length — it never indexes the empty binding — so
+    /// an unguarded translation fails on the value instead of hanging.
+    /// The output starts at a nonzero SENTINEL: an uninitialized buffer
+    /// happened to read `[0]`, so a skipped dispatch or a skipped write
+    /// passed the empty assertion vacuously (PR #89 r1 P2). Both
+    /// dispatches launch exactly ONE thread: `dispatch` hardcodes 256
+    /// threads per group regardless of `@workgroup_size(1)`, which
+    /// raced 256 non-atomic stores on the same word.
+    #[test]
+    #[serial_test::serial]
+    fn array_length_of_empty_binding_is_zero() {
+        let Some(backend) = test_device() else { return };
+        let kernel = r#"
+@group(0) @binding(0) var<storage, read> xs: array<f32>;
+@group(0) @binding(1) var<storage, read_write> out: array<u32>;
+@compute @workgroup_size(1)
+fn probe() { out[0] = arrayLength(&xs); }
+"#;
+        let pipeline = backend.compile("probe", kernel).unwrap();
+        let out = backend.create_buffer(&[u32::MAX]).unwrap();
+
+        let empty = backend.create_buffer::<f32>(&[]).unwrap();
+        backend
+            .dispatch_ex(&pipeline, &[&empty, &out], (1, 1, 1), (1, 1, 1))
+            .unwrap();
+        let got: Vec<u32> = backend.read_buffer(&out).unwrap();
+        assert_eq!(got, vec![0], "arrayLength of an empty binding");
+
+        let five = backend.create_buffer(&[0.0f32; 5]).unwrap();
+        backend
+            .dispatch_ex(&pipeline, &[&five, &out], (1, 1, 1), (1, 1, 1))
+            .unwrap();
+        let got: Vec<u32> = backend.read_buffer(&out).unwrap();
+        assert_eq!(got, vec![5], "arrayLength of five elements");
+    }
+
+    /// MSL cached under the version-2 key predates the empty-binding
+    /// guard: its `arrayLength` wraps for a 0-byte binding (Finding 2).
+    /// A file staged at the OLD key with a body that cannot compile must
+    /// be a miss; a hit would serve unguarded MSL to every
+    /// `compile_cached` user.
+    #[test]
+    #[serial_test::serial]
+    fn version_2_cache_key_is_a_miss() {
+        let Some(backend) = test_device() else { return };
+        let wgsl = r#"
+@group(0) @binding(0) var<storage, read> input: array<f32>;
+@group(0) @binding(1) var<storage, read_write> output: array<f32>;
+@compute @workgroup_size(64)
+fn k(@builtin(global_invocation_id) id: vec3<u32>) {
+    if (id.x >= arrayLength(&input)) { return; }
+    output[id.x] = input[id.x] + 2.0;
+}
+"#;
+        let tmp = std::env::temp_dir().join("borsalino_version_2_cache_test");
+        let _ = std::fs::remove_dir_all(&tmp);
+        let dir = tmp.join("borsalino");
+        let _ = std::fs::create_dir_all(&dir);
+        let _guard = RestoreEnv(std::env::var_os("XDG_CACHE_HOME"));
+        unsafe { std::env::set_var("XDG_CACHE_HOME", &tmp) };
+
+        // The version-2 key: FNV-1a over `2u64` (LE) then the WGSL.
+        let mut old_key: u64 = 0xcbf29ce484222325;
+        for &b in 2u64.to_le_bytes().iter().chain(wgsl.as_bytes()) {
+            old_key ^= u64::from(b);
+            old_key = old_key.wrapping_mul(0x100000001b3);
+        }
+        let stale = dir.join(format!("k_{old_key:016x}.msl"));
+        std::fs::write(
+            &stale,
+            format!(
+                "{}\nkernel void k() {{ this is not metal }}",
+                make_sizes_header(&[0, 1], "k")
+            ),
+        )
+        .unwrap();
+
+        let pipeline = backend.compile_cached("k", wgsl);
+        let p = match pipeline {
+            Ok(p) => p,
+            Err(e) => panic!("a version-2 cache entry must be a miss, never served: {e:?}"),
         };
         let input = backend.create_buffer(&[1.0f32, 2.0, 3.0, 4.0]).unwrap();
         let output = backend.create_buffer_uninit::<f32>(4).unwrap();
