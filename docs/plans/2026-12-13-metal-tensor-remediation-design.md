@@ -270,8 +270,11 @@ is running.
   divides by `1 + tanh(arg)`, subject to the ruler's `1e-6` floor).
   Operator decision (2026-12-13): recorded for the `borsalino-tensor`
   owners — a per-backend ruler for `|arg| ≳ 4.1` on negative inputs, or
-  a formula without the cancellation. The Metal gate stays red on this
-  one test until then; PR E carries it in the seam table.
+  a formula without the cancellation. The unfiltered suite still fails
+  on this one test on Metal until then. CI policy is a separate,
+  later decision (PR #90, operator 2026-12-17): the macOS gate excludes
+  the test BY NAME, so the gate is green while the seam stays open.
+  PR E carries the residual in the seam table.
 - **Fused-vs-composed bit-exactness** may fail with a real difference on
   Apple's compiler. Precise math should make it *more* likely to hold; if it
   does not, the options are contract decisions (handoff §5).
