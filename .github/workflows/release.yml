@@ -30,6 +30,26 @@ jobs:
       - name: Publish
         run: cargo publish --package borsalino --token ${{ secrets.CARGO_REGISTRY_TOKEN }}
 
+      - name: Verify borsalino-tensor's borsalino pin matches the root version
+        run: |
+          CARGO_VERSION=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "borsalino") | .version')
+          PIN=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "borsalino-tensor") | .dependencies[] | select(.name == "borsalino") | .req' | head -1)
+          if [ "$PIN" != "$CARGO_VERSION" ]; then
+            echo "borsalino-tensor pins borsalino $PIN, but the root publishes $CARGO_VERSION — update the tensor crate's borsalino dep in the release PR"
+            exit 1
+          fi
+
+      - name: Publish borsalino-tensor
+        run: cargo publish --package borsalino-tensor --token ${{ secrets.CARGO_REGISTRY_TOKEN }}
+
+      - name: Create borsalino-tensor version tag
+        run: |
+          TENSOR_VERSION=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "borsalino-tensor") | .version')
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -a "borsalino-tensor-v${TENSOR_VERSION}" -m "borsalino-tensor v${TENSOR_VERSION}"
+          git push origin "borsalino-tensor-v${TENSOR_VERSION}"
+
   github-release:
     name: Create GitHub Release
     runs-on: ubuntu-latest
