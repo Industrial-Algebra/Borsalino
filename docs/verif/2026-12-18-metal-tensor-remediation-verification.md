@@ -11,7 +11,7 @@
 
 ## 1. Gate Matrix Results
 
-All GPU suites were run sequentially on Hantaro with `BORSALINO_TENSOR_REQUIRE_GPU=1` and `CARGO_TARGET_AARCH64_APPLE_DARWIN_LINKER=/usr/bin/cc`, at `d19dca5`. No test was skipped or filtered for this record; the one failure below is the recorded residual (§5).
+All GPU suites were run sequentially on Hantaro with `BORSALINO_TENSOR_REQUIRE_GPU=1` and `CARGO_TARGET_AARCH64_APPLE_DARWIN_LINKER=/usr/bin/cc`, at `d19dca5`. No tensor GPU test was skipped or filtered for this record; the one failure below is the recorded residual (§5). The root Metal run ignores 5 doctests (the `+5 doc` column).
 
 | Suite | Command | Passed | Failed | Ignored | Duration |
 |---|---|---:|---:|---:|---:|
@@ -24,7 +24,7 @@ All GPU suites were run sequentially on Hantaro with `BORSALINO_TENSOR_REQUIRE_G
 | `gpu_perf` | `cargo test -p borsalino-tensor --features gpu --test gpu_perf -- --nocapture` | 2 | 0 | 0 | 0.85s |
 | **Tensor GPU total** | | **97** | **1** | **0** | |
 | CPU door (`borsalino-tensor`) | `cargo test -p borsalino-tensor` | 194 (+3 doctests) | 0 | 0 | ~5s |
-| Root Metal (`borsalino`) | `BORSALINO_REQUIRE_METAL=1 cargo test --features metal` | 62 (+2 doctests) | 0 | 0 | 0.22s |
+| Root Metal (`borsalino`) | `BORSALINO_REQUIRE_METAL=1 cargo test --features metal` | 62 (+2 doctests) | 0 | 0 (+5 doc) | 0.22s |
 
 The single failure is `gpu_gelu_tanh_matches_cpu_within_measured_seams` (`gpu_l3`), the recorded residual. Baseline for comparison (`2026-12-12`): tensor GPU **59/37** with two ~78 s hangs; every suite now finishes in seconds. Progression across the program: **59/37 → 88/8 (#86) → 93/3 (+#87) → 95/1 (+#89)**; the two additional passes here are `gpu_perf`'s two tests, which the baseline ran separately and vacuously (§6).
 
@@ -32,7 +32,7 @@ CI on `develop` after #90 is green, including the new `Run tensor GPU suites (me
 
 ## 2. Seam Table
 
-Every row is now **measured at `d19dca5`** — no row is blocked. 5080 values are quoted from the predecessor record for comparison; bounds are the tests' own assertions, unchanged throughout the program (no bound was widened).
+Every row now has a Metal measurement — no row is blocked. The matrix and seam lines were measured at `d19dca5`; the `gelu_tanh` sweep tally is from #87's probe (build `8510c42`, source-identical to its converged code). 5080 values are historical: quoted from the predecessor record, except the golden row, which is recorded in `borsalino-tensor/tests/gpu_golden.rs:97-99`. Bounds are the tests' own assertions, unchanged throughout the program (no bound was widened).
 
 | Seam | 5080 observed | Bound (asserted) | Metal observed at `d19dca5` | Status |
 |---|---|---|---|---|
@@ -40,8 +40,8 @@ Every row is now **measured at `d19dca5`** — no row is blocked. 5080 values ar
 | `exp` | ≤2 normal / 30 worst @ x=88 | 32 ulp (`gpu_l3.rs:244`) | **1 ulp** (220 samples) | PASS |
 | `1/sqrt` (incl. eps-scale) | 2 ulp | 2 ulp (`gpu_l3.rs:237,246`) | **1 ulp** (220 samples); **0 ulp** over the 36 epsilon-scale args down to `1e-12` | PASS |
 | `softmax` | 48 ulp | 64 ulp | **2 ulp** | PASS (was BLOCKED, Finding 1) |
-| `gelu_tanh` | 2.163e-6 rel | 1e-4 rel (`gpu_l3.rs:369`) | **2.980e-1 rel** at `x = -5` (`-0.0` vs `-2.9802322e-7`); 29 of 515 sweep samples exceed the bound | **OPEN — recorded residual (§5)** |
-| `layer_norm` | 5.5e-3 rel | (measured) | **2.521e-7 rel** (eps 1e-5); **1.946e-7 rel** (eps 1e-12) | PASS (was BLOCKED, Finding 1) |
+| `gelu_tanh` | 2.163e-6 rel | 1e-4 rel (`gpu_l3.rs:370-371`) | **2.980e-1 rel** at `x = -5` (`-0.0` vs `-2.9802322e-7`); 29 of 515 sweep samples exceed the bound (sweep tally from #87's probe, §5) | **OPEN — recorded residual (§5)** |
+| `layer_norm` | 5.5e-3 rel | 1e-2 rel (`gpu_l3.rs:492-493`) | **2.521e-7 rel** (eps 1e-5); **1.946e-7 rel** (eps 1e-12) | PASS (was BLOCKED, Finding 1) |
 | composed attention (typed door) | 7.1e-7 rel | 1e-5 | **7.004e-7 rel** | PASS (was BLOCKED, Finding 1) |
 | fused attention (typed door / harness) | 1.28e-6 rel | 1e-5 | **7.004e-7 rel** (typed door); **1.435e-6 rel** (harness, `gpu_l3`) | PASS (was BLOCKED, Finding 1) |
 | golden path (MiniLM layer 0) | 5.155e-7 vector-rel | 1e-5 | **5.363e-7 rel** (GPU vs numpy fixture, 29 cases); **2.815e-7 rel** (GPU vs CPU twin) | PASS (was 1/2, Finding 1 + fast math) |
@@ -80,15 +80,15 @@ golden gpu vs cpu twin: 29 cases, worst rel 2.815e-7
 
 ## 5. The One Open Seam: `gelu_tanh` on Metal (recorded, not fixed)
 
-This is the only remaining unfiltered failure. It is a **measured, recorded residual**, not a regression introduced by the fixes and not a candidate for bound-widening in this program.
+This is the only remaining unfiltered failure, and the failing TEST predates the fixes — but the failure profile is not unchanged. **Measured by PR #91's reviewer, running the same 515-input probe on the pre-fix `dc10b2d` and on `d19dca5`:** precise math changes which points fail — 32 violators before, 29 after (11 newly exceed the bound, 14 cease to) — and increases the worst CPU-relative discrepancy from `1.533e-1` to `2.980e-1`. At index 308 (`x = -5.018979`) GPU and CPU originally agreed exactly (error 0); now the GPU returns `-0.0` against the same CPU value (error `1.496e-1`). So the accurate statement is a trade-off: the fast-math `NaN` cases are fixed, while the near-saturation cancellation discrepancies shift and, at the worst point, grow. It remains a recorded residual, not a candidate for bound-widening in this program.
 
-**Measured** (PR #87's final probe on the converged build; the seam test's own 515-sample sweep and ruler):
+**Measured** (PR #87's final probe, build `8510c42`; the seam test's own 515-sample sweep and ruler):
 
 - 29 of 515 samples exceed the `1e-4` ruler, all negative `x ∈ [-5.145, -3.432]` (Metal-evaluated `|arg| ∈ [4.181, 8.965]`); max relative error `2.980e-1`; the other 486 samples max `8.280e-5`. Nine violators return `-0.0` (exact saturation); the other twenty have non-zero outputs with ruler values `1.278e-4` to `1.465e-1`.
 - Metal's precise `tanh` differs from macOS libm's by one or two binary32 spacings at the Metal-evaluated argument of every violator: `+1` toward `±1` in 21 cases, `+2` in 1 (`x = -5`), `-1` toward `0` in 7. Metal returns exactly `1.0` from `arg = 8.317766`; libm only from `9.010914`.
-- The kernel multiplies by `1 + tanh(arg)`, so near `-1` the *relative output error* divides each spacing by the small `1 + tanh(arg)` (subject to the ruler's `1e-6` floor) — the cancellation amplifies a 1–2 spacing difference past the bound from about `|arg| ≈ 4.06`.
+- **Inferred** (from the measurements and `GELU_TANH`'s formula): the kernel multiplies by `1 + tanh(arg)`, so near `-1` the *relative output error* divides each spacing by the small `1 + tanh(arg)` (subject to the ruler's `1e-6` floor) — the cancellation amplifies a 1–2 spacing difference past the bound.
 - Metal evaluates the argument expression fma-contracted (echo kernel matches `x + 0.044715 * c` as one fma on all 513 non-subnormal-argument sweep inputs); equivalence to the kernel's internal register is inferred, not read.
-- **Calculated, not measured:** against double-precision `math.tanh` rounded to binary32, libm is the correctly rounded result on all 29 arguments; Metal is 1–2 spacings off. The 5080's behavior at these arguments is not established; there the test agrees with the CPU reference to `2.163e-6`.
+- **Calculated, not measured:** the one-spacing crossover is `atanh(1 - 2^-24/1e-4) ≈ 4.0590` (two-spacing: `≈ 3.7123`) — a sensitivity estimate, not a measured cutoff; the smallest MEASURED violating `|arg|` is `4.181389`. Against double-precision `math.tanh` rounded to binary32, libm is the correctly rounded result on all 29 arguments; Metal is 1–2 spacings off. The 5080's behavior at these arguments is not established; there the test agrees with the CPU reference to `2.163e-6`.
 
 **Disposition (operator decisions).** 2026-12-13: recorded for the `borsalino-tensor` owners — a per-backend ruler for negative inputs with `|arg| ≳ 4.1`, or a cancellation-free formula such as `x / (1 + exp(-2·arg))`; no bound widened, no polyfill. 2026-12-17: the CI gate (#90) excludes this one test **by name**, with a workflow comment pointing to the record — a tracked exclusion while the seam stays open, distinct from the unfiltered result recorded here.
 
@@ -130,4 +130,4 @@ Not a release-train gate. In the predecessor record every Metal attention timing
 
 ---
 
-*Program: `docs/plans/2026-12-13-metal-tensor-remediation-design.md`. All measurements in this record were taken at `d19dca5` on Hantaro; commands are given with each table. The `ia-moment` review loops and their dispositions live on PRs #85–#90.*
+*Program: `docs/plans/2026-12-13-metal-tensor-remediation-design.md`. The gate matrix, the raw seam lines, and the timings in this record were measured at `d19dca5` on Hantaro (commands given with each table). The `gelu_tanh` sweep figures are from #87's probe at `8510c42`, and the pre/post comparison in §5 was measured by PR #91's reviewer on `dc10b2d` and `d19dca5`. 5080 figures are historical, sourced as noted in §2. The `ia-moment` review loops and their dispositions live on PRs #85–#91.*
