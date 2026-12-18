@@ -210,6 +210,18 @@ runtime on the self-hosted Mac, and that the runner cannot execute two GPU
 jobs concurrently (`serial_test::serial` is process-local; the runner's
 concurrency must be 1, or the step takes a cross-process lock).
 
+*Outcome (2026-12-17, PR C merged at `3eff8df`).* The step runs
+`cargo test -p borsalino-tensor --features gpu -- --skip
+gpu_gelu_tanh_matches_cpu_within_measured_seams`: **one test excluded by
+name**, by operator decision (2026-12-17, option 1), with a comment in the
+workflow naming the residual and pointing here and to PR #87's record. The
+`gelu_tanh` residual itself is resolved later by the tensor owners, not by
+this program. Measured on `develop @ 3eff8df`: the exact gate command exits
+0 in **22 s** (all suites including `gpu_perf`; `gpu_l3` 12 passed + 1
+filtered out). Serialization verified on Hantaro: ONE `Runner.Listener`
+(one job at a time), cargo's sequential test targets, and `serial_test`
+within each process — no cross-process lock needed.
+
 **PR E.** `docs/verif/2026-12-XX-metal-tensor-remediation-verification.md` on
 a `verif/*` branch: the full gate matrix (six suites, `gpu_perf`, CPU door,
 root Metal) at the post-fix `develop` HEAD; the seam table with every row now
@@ -258,8 +270,11 @@ is running.
   divides by `1 + tanh(arg)`, subject to the ruler's `1e-6` floor).
   Operator decision (2026-12-13): recorded for the `borsalino-tensor`
   owners — a per-backend ruler for `|arg| ≳ 4.1` on negative inputs, or
-  a formula without the cancellation. The Metal gate stays red on this
-  one test until then; PR E carries it in the seam table.
+  a formula without the cancellation. The unfiltered suite still fails
+  on this one test on Metal until then. CI policy is a separate,
+  later decision (PR #90, operator 2026-12-17): the macOS gate excludes
+  the test BY NAME, so the gate is green while the seam stays open.
+  PR E carries the residual in the seam table.
 - **Fused-vs-composed bit-exactness** may fail with a real difference on
   Apple's compiler. Precise math should make it *more* likely to hold; if it
   does not, the options are contract decisions (handoff §5).
