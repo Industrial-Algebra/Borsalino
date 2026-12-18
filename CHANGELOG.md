@@ -2,7 +2,450 @@
 
 All notable changes to Borsalino are documented in this file.
 
-## [Unreleased]
+## [0.9.0] — 2026-12-18
+
+The tensor compute layer ships for real: **borsalino-tensor 0.1.0**
+publishes alongside the root — the typed op-set contract (T0), the CPU
+reference, the GPU door (Vulkan + Metal), the fused attention, and the
+golden-verified embedding path. The release was held one cycle by the
+Metal tensor gate (PR #85) while the substrate's Metal path was
+remediated (PRs #86–#91) — the hold cleared with every finding fixed
+and measured.
+
+### Changed — the two-crate release train
+
+- The release workflow now publishes **borsalino-tensor** after the
+  root, with a version-pin guard (the tensor crate's `borsalino` dep
+  must match the root's publishing version) and a namespaced
+  `borsalino-tensor-v*` tag. The tensor crate versions independently
+  (0.1.0 here); its `borsalino` dep tracks the root at 0.9.
+
+### Fixed — Metal tensor gate remediation (PRs #86–#91, Hantaro)
+
+- The tensor GPU suite on Metal: **59/37 → 97/1** at `d19dca5`
+  (the one remaining failure is the recorded `gelu_tanh` residual,
+  below). `exp` (1 ulp / 32), `tanh` (2 ulp / 2), `1/sqrt` (1 ulp / 2),
+  `softmax` (2 ulp / 64), `layer_norm` (2.52e-7), composed and fused
+  attention (~7e-7), and the golden path (5.36e-7) all sit within
+  bounds. Fused-vs-composed bit-exactness is **verified, no longer
+  vacuous** — the Finding-1 miscompile had zeroed `params` buffers so
+  both doors produced all-zero outputs and any bit-comparison passed.
+- **Finding 1 (#86)**: the MSL fix-up keeps each storage binding's
+  element type (was: every array rewritten to `float*`; `array<u32>`
+  params read as float→uint conversions → `0u`). The on-disk MSL cache
+  is format-versioned.
+- **Finding 2 (#89)**: `arrayLength` of an empty binding is 0 (naga's
+  count underflowed to 2^30 on a 0-byte buffer → a ~78s GPU hang and
+  `NaN` on sum-of-empty). Every count naga emits is guarded.
+- **Finding 3 (#87/#88)**: every Metal library compiles with
+  `fastMathEnabled = NO` — the default's `tanh` returned `NaN` at
+  x ≥ 44.37 and flushed small inputs to `+0.0`; `gelu_tanh` inherited
+  the `NaN` at x ≥ 10.1. Metal results may differ in the last bits
+  from earlier releases; transcendentals may be slower.
+- **CI (#90)**: the macOS job now gates the tensor GPU suites
+  (previously it ran the root package only — the whole tensor Metal
+  gap). One named exclusion: the `gelu_tanh` residual.
+- **The open `gelu_tanh` seam** (recorded, not fixed, operator's
+  decision): 29/515 probe samples on negative x ∈ [-5.145, -3.432]
+  exceed the 1e-4 ruler (worst 2.98e-1; nine violators return `-0.0`).
+  Metal's precise `tanh` differs from macOS libm by 1–2 spacings near
+  saturation; the kernel's `1 + tanh` cancellation amplifies it past
+  the bound. The candidate fix for the tensor owners: a per-backend
+  ruler for negative inputs with |arg| ≳ 4.1, or the cancellation-free
+  `x / (1 + exp(-2·arg))` form. The real Metal crossover table
+  (min-of-5, 13 shapes) is recorded in the remediation doc — fused
+  wins only at the smallest shapes there, composed from S ≈ 64.
+
+
+### Added (borsalino-tensor) — T4a: the golden embedding path
+
+- `path::SentenceEncoder` — the composed sentence-embedding path
+  (handover §5) over ONE real BERT encoder layer + attention-masked
+  mean pooling + L2 normalization: two twins running the SAME op
+  sequence (the CPU twin through the `Executable` references — the
+  oracle; the GPU twin through the typed door with the fused
+  attention and the real `reshape` view transitions).
+- The golden fixtures (`tests/fixtures/golden_minilm_path/`): the
+  verbatim published MiniLM-L6-H384 layer-0 weights (word table
+  pruned to the corpus vocabulary — verbatim rows, 142 of 30522),
+  the corpus SHARED with Katakuri's tokenizer golden vectors (26
+  singles + 3 padded batch rows — both halves of the
+  sentence-embedding story prove against the same corpus), and
+  expected outputs from a numpy f32 reference implementing the
+  contract semantics (select-MIN masking, q-pre-scale, tanh gelu,
+  biased-variance LayerNorm eps 1e-12). The erf-vs-tanh gelu
+  deviation vs the published model's exact forward pass is measured
+  and recorded (max_abs 7.25e-5) for a future gelu_erf op.
+- The head split: `[S, H] -> [heads, S, D]` as `transpose ->
+  reshape -> transpose_last2` — a REAL permutation, discovered the
+  hard way (a flat `[S, H]` re-viewed as `[1, heads, S, D]`
+  scrambles tokens and heads; the bug measured 4.4e-1 before the
+  fix and is the golden suite's headline catch).
+- Measured (5080/Vulkan, 29 cases): CPU twin vs numpy fixture
+  5.3e-7 vector-rel (bound 1e-5); GPU twin vs fixture 5.155e-7
+  (bound 1e-5); GPU twin vs CPU twin 3.106e-7 (bound 1e-5); GPU
+  determinism bit-identical across repeat runs.
+- 5 path mutations killed with observed failures: the split and
+  merge permutations dropped (0.696/0.594 — the scrambling
+  signature), the FFN residual dropped, gelu replaced by identity,
+  and the L2 normalization removed.
+- r1 #83 fixes (1 P1, 3 P2): the encoder's public fields are
+  validated BEFORE any dimension arithmetic on both doors
+  (SentenceEncoder::validate — a zero row count, an empty table, an
+  indivisible width, a malformed pair now fail through
+  InvalidPathConfig, never a division panic; width/pos_rows are
+  crate-private, valid only post-validate; the reviewer's three
+  reproducers pinned as malformed-config tests). The golden
+  comparison helpers reject corrupt outputs loudly (unequal/empty
+  lengths, non-finite components, an all-zero reference — NaN
+  metrics previously vanished through f64::max; helper regressions
+  pinned for NaN, truncated, and empty). The reshape rule's
+  inference now REFUSES with ReshapeOutputIsData instead of
+  fabricating a placeholder shape (the generic check had rejected a
+  valid [2,3] -> [3,2] via the fabricated inference; check is now
+  count-based for the rule, check_inputs is a custom port-forms +
+  rank gate, and the refusal + count-check are pinned). The fixture
+  inputs are pinned: model revision + SHA-256 digests of both source
+  files in the index provenance and the README, with fail-closed
+  regeneration (mismatch refuses; --allow-drift for deliberate
+  changes that update PINNED in the same commit) and the stack
+  identity recorded (numpy 2.5.5 — byte-identical regeneration is
+  stack-verified; other BLAS may shift within rounding).
+- r2 #83 fixes (1 P1, 1 P2): the reshape rule's count-based check
+  now validates ARITY and the dims port's rank BEFORE comparing
+  counts (it bypassed `infer` — which refuses for this rule — so it
+  also bypassed the arity check: empty inputs panicked at
+  `inputs[0]`, and a rank-2 dims port silently passed the count
+  comparison; both pinned). max_abs asserts component finiteness
+  BEFORE the fold — `f64::max(0.0, NaN) == 0.0`, so a NaN difference
+  folded away and the metric returned a passing 0.0 (the r1 fix's
+  assert-after-the-fold could never fire; the regression is pinned).
+- r2 #83, the INTERMITTENT the repeated suite runs exposed (a real
+  kernel fix): the fused attention's pass-3 j=0 peel — `fma(p0, v,
+  0.0)` with a LITERAL zero addend — intermittently compiled to a
+  bare multiply (observed: per-process-stable, ~30-40% of
+  full-suite runs, reproducible only after prior tests; identical
+  SPIR-V byte-for-byte across processes — the fold happens in the
+  driver's SPIR-V-to-SASS compilation, an illegal rewrite per
+  SPIR-V signed-zero semantics whose only visible damage is the
+  -0.0 product corner, invisible to positive values). The kernel now
+  ZERO-INITIALIZES the row and accumulates from j = 0 through the
+  read-modify-write form — the first term's addend is the STORED
+  0.0, a runtime load no compiler can fold, matching the composed
+  path's `acc = 0.0` bit-for-bit. Verified: 20/20 clean full-suite
+  runs post-fix (pre-fix ~35% failing); the pass-3 order-reversal
+  and mask-drop mutations still kill; the zero-init drop is an
+  observed non-kill on this stack (fresh device pages read as zero —
+  the buffer's content is non-contractual; the zero-init is
+  correctness by construction, documented in the kernel).
+- T4b — the perf gates (always-on, `tests/gpu_perf.rs`) + the
+  measured crossover: the fused attention carries a regression gate
+  (fused <= composed x 1.5, Duration-integer arithmetic — fused*2
+  <= composed*3) pinned in its measured WIN region (small S: the
+  composed path's six per-op dispatches, each a submit plus a
+  vkQueueWaitIdle queue-drain, are a ~3ms floor; small D: the
+  narrow per-row working set), plus >10x absolute clamps at every
+  gate shape and a clamps-only case at the large-S shape where
+  fused loses BY DESIGN (0.36x measured — the crossover sits near
+  S=48-64 at D=64 and past S=128 at D<=16). Bit-exactness asserted
+  at every gate shape before any timing. The timing harness warms
+  up OUTSIDE the measurement (r1 #84: warm-up samples entering the
+  minimum could win it outright); the sweep's 13 shapes run
+  printed-not-asserted, visible under --nocapture/--show-output.
+  Both gates mutation-verified:
+  kernel x16 slowdown trips the ratio gate (observed 5.6x rise);
+  a below-measurement clamp trips the clamp assert. The crossover
+  doc (docs/perf/2026-12-13-fused-attention-crossover.md) records
+  the table, the two floors (six-dispatch overhead vs the D-wide
+  per-row working set — an INFERENCE from flat-in-B/H wall-clock
+  and D-scaling, not a disassembly verdict), the r2 zero-init
+  fix's measured perf-neutrality (A/B), the min-of-N methodology
+  note (the T3c-era 2.1x was single-shot inflation of composed),
+  the gates' true sensitivity (trips at 3.65-5.40x slowdown; a 3x
+  slowdown passes by design), and the two future fixes (dd-tiled
+  fused kernel; fence-per-dispatch composed waits).
+
+
+### Added — the fused 4-D attention kernel (borsalino-tensor T3c)
+
+- `GpuTensor::attention_fused` + the harness `execute_attention`:
+  ONE kernel, one invocation per `(b,h,i)` row, serial within the
+  row — no `[B,H,S,S]` score or probability intermediate is ever
+  materialized (the Quantizon win: a B=1,H=12,S=512 forward's two
+  ~12.6 MB intermediates become nothing; the K^T transpose becomes
+  swapped indexing). The typed and composed paths share one
+  validation prologue (one copy of the contract gate).
+- **Bit-exact with the composed path on one door**: the kernel
+  replicates the composed arithmetic step-for-step (the
+  `1/sqrt(D)` scale rides the params buffer as bits from the same
+  host expression; the score chain is the T2c fma-per-term form
+  with the per-element pre-scaled `q · scale` as the first fma
+  argument; the mask select replaces masked scores with exactly
+  `f32::MIN` in-kernel; the softmax keeps the composed max/sum/
+  divide order; the output contraction keeps the j-ascending
+  fma-per-term form) — pinned bit-for-bit at three shapes
+  including the reviewer fixtures, plus determinism.
+- Pass 3 accumulates j-outer with read-modify-write on the row's
+  private output slice (only that invocation touches it; the j=0
+  term peels out as the initialization, written as an explicit
+  `fma(p0, v, 0.0)` — the composed first term's exact form — so
+  no zero-init pass): one `exp` per `(i,j)`,
+  the composed path's own exp count. A first d-outer draft paid
+  D× the exps and ran 4× SLOWER than composed; the j-outer form
+  measures 2.1x faster at B=2,H=4,S=128,D=64 and 1.1x at
+  B=1,H=12,S=512,D=64 (the latter's intermediates are L2-resident
+  on this hardware, so the traffic win is modest there — the real
+  crossover analysis is T4's).
+- Cross-door: the same seam set as composed (the softmax `exp`
+  only), 1.28e-6 relative worst measured vs the CPU reference on
+  the shared fixture (bound 1e-5). Mutations killed (asserted
+  replacements, observed failures): scale drop (via the
+  CPU-reference comparison — the bit-exact pin cannot see it,
+  since the shared scale mutates BOTH doors identically), mask
+  select drop, mask inversion, and a pass-3 accumulation-order
+  reversal (the bit-exact pin catches it). One OBSERVED non-kill,
+  stated with its evidence and its limits (r1 #82 P2): an
+  fma->mul+add mutation on the score chain survives — the
+  fixtures are host-verifiably discriminating (a f64 emulation of
+  the two chains diverges on 18 terms of the [2,2,5,4] fixture
+  and 315 of the [2,3,16,8] one), so equal GPU outputs under the
+  mutated source are evidence that this stack's compile chain
+  (naga or the NVIDIA driver) re-fuses the trailing multiply-add
+  into a single-rounding FMA — the T2a fusion-freedom doctrine
+  in reverse. It is an inference from observed equality, not a
+  disassembly-verified fact, and it is stack-specific: another
+  naga/driver pair may compile the unfused form with separate
+  roundings, where the bit-exact pin WOULD kill it.
+- r1 #82 P1 fixes: the pass-3 j=0 peel is an explicit
+  `fma(p0, v, 0.0)`, not a bare multiply — fma rounds the SUM,
+  and opposite-signed zeros sum to +0.0 under round-to-nearest,
+  so the reviewer's Q=K=0, V=-0.0 fixture would have produced
+  -0.0 where the composed path produces +0.0 (pinned now, with
+  the +0.0 bit asserted). The harness entry validates the mask
+  through the shared validator BEFORE its empty return (a
+  `[1,1,2,0]` shape with mask `[1,0.5]` now rejects; the typed
+  prologue and the harness entry share ONE copy of the {0,1}
+  check).
+
+### Added — composed scaled dot-product attention (borsalino-tensor T3b)
+
+- `Attention` (L3, composed): Q/K/V `[B,H,S,D]` + the fleet-native
+  `[B,S]` 0/1 mask (the tokenizer's form) -> `[B,H,S,D]`. The typed
+  door's `GpuTensor::attention` composes the kernels —
+  host-computed `1/sqrt(D)` scale applied once to Q as a
+  `[1]`-broadcast multiply, `transpose_last2` + `batched_matmul`
+  scores, the mask step, `softmax`, and `probs · V`. The CPU
+  reference mirrors the composition's arithmetic exactly (the oracle
+  for T3c's fused kernel); the only cross-door seam is the softmax
+  intrinsics, measuring 7.1e-7 relative worst on the composed chain
+  (bound 1e-5). Two `[B,H,S,S]` intermediates live on device — the
+  fused T3c kernel removes them.
+- `AttentionMask` (L3, exact, broadcast): the mask step —
+  `select(f32::MIN, score, mask != 0.0)`. REPLACE, not the
+  candle/HF additive `score + (1-m)·MIN`: addition only reaches MIN
+  when `|score|` is far below the half-ulp at MIN (~1e31); a
+  `1e38` score stays above MIN and a `-1e38` one overflows the sum
+  to `-inf` (NaN through softmax). Selection makes the masked value
+  exactly MIN for every input. The `{0.0, 1.0}` restriction is
+  `Attention`'s contract; the select itself is truthy.
+- The mask contract, stated precisely (review r1 sharpened it):
+  a fully masked row softmaxes to uniform `1/S` UNCONDITIONALLY
+  (every score replaced by MIN — pinned on both doors with
+  huge-magnitude K fixtures); a padded key column's weight is
+  exactly zero whenever the row's max unmasked score exceeds
+  `f32::MIN` (every practical input; `exp` underflow — pinned by
+  poison-the-V tests); the one corner no finite floor can close: a
+  row whose every unmasked score is itself exactly `f32::MIN`
+  softmaxes to uniform (softmax of indistinguishable values; only
+  `-inf` is below every finite score, and the shared finiteness
+  gate excludes it). Mask values outside `{0.0, 1.0}` reject
+  (`InvalidMask`), validated BEFORE the empty short-circuit and
+  before any allocation or dispatch.
+- Empty contracts: zero `B`/`H`/`S`/`D` all produce the empty
+  output, allocated nothing (the reference validates then returns —
+  a `[0,1,u32::MAX,0]` shape no longer overflows the S^2 scratch).
+  Determinism: every kernel in the composition is fixed-order.
+  Equivalence class: Transcendental.
+
+### Fixed — WGSL entry points named `main` failed on Metal
+
+- The Metal compile path looked up the pipeline function by the
+  REQUESTED entry-point name, but naga renames entry points that
+  collide with MSL reserved words — `main` is forbidden by the Metal
+  Shading Language Specification (section 1.4.4), so `fn main`
+  (accepted by the Vulkan door, and the most natural WGSL name)
+  emitted as `main_` and the lookup failed with a confusing
+  "function 'main' not found in compiled library". The compile path
+  now resolves the EMITTED name from naga's translation info and
+  looks that up (un-renamed names are unaffected: emitted ==
+  requested). An entry point whose translation failed surfaces its
+  error instead of falling back to the requested name — a module can
+  contain entries named `main` AND `main_`, where the rename of
+  `main` emits `main_`, and the fallback would look up a kernel
+  belonging to the other entry point. The MSL disk-cache header
+  carries the emitted name, and legacy headers (pre-entry-field)
+  are treated as cache MISSES: the pre-fix compile wrote the cache
+  before the failing lookup, so failed `fn main` compiles left
+  legacy-header residue whose body holds the renamed kernel —
+  loading it with the requested name would keep failing forever.
+  Found by the first mac CI run of the view tests below, which use
+  a `fn main` kernel.
+
+### Added — Metal view-binding runtime tests (T2d-1's deferred
+verification)
+
+- Four device-gated tests in the Metal backend mirroring the Vulkan
+  view suite, written now that the self-hosted Apple Silicon runner is
+  back: a view at an element offset reads exactly its own bytes
+  (offset and length are separate `setBuffer` args — a swap reads from
+  the wrong place), `whole_view` dispatch is bit-identical to plain
+  `dispatch`, `arrayLength` reports the VIEW's span through the
+  `_mslBufferSizes` constant (not the parent allocation), and a
+  1-byte-aligned `u8` view offset rejects at dispatch naming Metal's
+  4-byte floor. These run on the CI mac job (which sets
+  `BORSALINO_REQUIRE_METAL`, so they can never silently skip there);
+  span validation stays pinned backend-free in the lib tests, where it
+  already covers both backends.
+
+### Added — `GpuBackend::storage_offset_alignment` (additive, T2d-2)
+
+- The backend's storage-buffer offset alignment floor as a trait
+  method (default 4 — the conservative documented floor; Vulkan
+  overrides with the device's `minStorageBufferOffsetAlignment`).
+  Backends enforce it at view dispatch; consumers that pack section
+  layouts for zero-copy binding (borsalino-tensor's `WeightStore`)
+  read it to pre-check at build.
+
+### Fixed — T2d-1 review round 1
+
+- Metal view dispatch bound the view's byte **length** as the
+  `setBuffer` **offset** (r1 P1): `view(4, 8)` encoded a 32-byte offset
+  instead of 16. Offset and length are now separate values at the
+  binding loop; `bind_buffer_sizes` takes plain byte lengths (its only
+  use of the former pairs).
+- Metal now rejects view offsets below the 4-byte storage-buffer
+  alignment floor before any GPU work (r1 P1): element alignment does
+  NOT imply device alignment — a `u8` buffer mints 1-byte-aligned
+  offsets. There is no queryable Metal limit, so the gate is the
+  conservative documented floor (compile-verified; runtime with
+  hardware).
+- `GpuBuffer::view(1, usize::MAX)` panicked computing the error
+  message — `offset + len` overflowed `usize` inside `format!` (r1
+  P1). The span message now prints the values it has without endpoint
+  arithmetic; pinned by a backend-free regression.
+- Regression: a `u8`-buffer view at a 1-byte offset rejects on the
+  Vulkan path too (pinned on the 5080).
+
+### Added — `GpuBufferView`: byte-ranged view bindings (T2d-1, substrate)
+
+- `GpuBuffer::view(offset_elements, len_elements)` and
+  `whole_view()` — a borrowed, element-aligned view into an existing
+  buffer, span-validated at creation (zero-length and past-the-end
+  spans reject before any backend call).
+- `GpuBackend::dispatch_v` / `dispatch_v_ex` — dispatch with views
+  bound at byte offsets instead of whole buffers. This is the substrate
+  primitive for manifest-driven weight binding: one buffer holds a
+  whole data section, each manifest entry binds as a view of its span.
+  **Required trait methods** — a backend that cannot bind views fails
+  at compile time, not silently (the one breaking edge for external
+  `GpuBackend` implementors; borsalino versions as 0.9.0 at release).
+- Vulkan: view bindings carry `offset(bytes).range(len)` — the exact
+  range also fixes the shader-visible runtime-array length to the
+  view's element count (`arrayLength` reports the view, not the parent
+  allocation). Offsets violating the device's
+  `minStorageBufferOffsetAlignment` reject at dispatch with the limit
+  named (the 5080 reports 16); the limit is exposed via
+  `VulkanBackend::storage_offset_alignment()` so section layouts can
+  be packed to bind zero-copy.
+- Metal: `setBuffer` at the view offset with naga's `_mslBufferSizes`
+  reporting the view's byte length (Metal bindings carry no range, so
+  the sizes constant is the only shader-visible length). The
+  `bind_buffer_sizes` signature is now plain byte lengths
+  (`&[u64]`) — behavior-preserving for whole-buffer callers.
+  Compile-verified for `aarch64-apple-darwin`; runtime verification
+  waits for Metal hardware.
+- Views are **operand** bindings: they borrow the parent (cannot
+  outlive it), never allocate, and are never read back directly.
+  Outputs stay whole buffers. Existing `dispatch`/`dispatch_ex` are
+  untouched.
+
+### Added — borsalino-tensor T1: CPU reference for L0–L2 (2026-10-26)
+
+- `borsalino-tensor::cpu` — the CPU reference implementation of the whole
+  T0 inventory (copy, cast, add, mul, broadcast_div, gather; sum,
+  masked_mean, rowwise_l2_norm, max; matmul, batched_matmul). First-class,
+  not a fallback (handover §4.2): it is Ijima's GPU-less execution path and
+  the equivalence oracle T2's kernels are measured against.
+- `borsalino-tensor::exec` — the execution surface: `Executable` (one trait,
+  every implementation), borrowed `View`s, and the documented gate order
+  (contract → spans → output → finiteness → compute).
+- `borsalino-tensor::oracle` — the equivalence harness:
+  `check_bit_identical` / `check_expected`, bit-pattern comparison with no
+  tolerance, generic over the output element type (so a cast kernel's `u16`
+  output is covered).
+- **Determinism policy**: every reduction sums strictly left-to-right over
+  the row-major element order in a single thread; matmul's `k`-chain is
+  ascending. No threads, no atomics, no order-dependent fast paths.
+- **Accumulation precision**: f32 throughout, including reduction
+  intermediates. f64 accumulation was rejected because the oracle must live
+  in the arithmetic domain of the kernels it judges (WGSL has no f64), and
+  f64 exactness is Amari's layer.
+- **Non-finite policy**: NaN/±inf *inputs* are rejected with the new typed
+  `TensorError::NonFiniteInput` before any element is read, so a NaN can
+  never decide an ordering or poison a reduction. Outputs stay unpoliced:
+  cast overflow to infinity and division by zero keep their contracted
+  IEEE-754 results.
+- New typed errors `IndexOutOfRange` (gather) and `EmptyReduction` (`max`
+  over an empty tensor — `sum` and `rowwise_l2_norm` return their
+  identities instead).
+- f16/bf16 conversions implemented in-crate (round-to-nearest-even, contract
+  midpoints, subnormal ramps) — **no new dependency**; every threshold in
+  `CastContract` is now an executable test, plus a full 65,536-pattern
+  roundtrip per narrow dtype.
+- Adversarial property tests: boundary buffer offsets, non-power-of-2 dims,
+  zero-sized and single-element tensors, empty batch/head dims, subnormal
+  magnitude spreads, huge-but-valid declared shapes, and order-sensitive
+  fixtures that fail under any other summation order.
+
+### Fixed (borsalino) — Metal: storage bindings keep their element types
+
+- The MSL fix-up rewrote every runtime-sized storage array to `float*`,
+  dropping the element type naga emits in `typedef <T> type_N[1];`. An
+  `array<u32>` binding (`params`, gather `indices`) was therefore read
+  through a float→uint conversion and written back through uint→float:
+  small integers (denormal `f32` bit patterns) came back as `0u`. The
+  fix-up now carries naga's element-type name and leaves an alias with
+  no recorded typedef untouched. Found by the `borsalino-tensor` Metal
+  gate (Finding 1, PR #85).
+- The on-disk MSL cache key now includes a format version
+  (`MSL_CACHE_FORMAT_VERSION`), so MSL cached before this fix is a miss
+  instead of being served to `compile_cached`.
+
+### Changed (borsalino) — Metal: pipelines compile with fast math disabled
+
+- Every Metal library is now compiled with `MTLCompileOptions`
+  `fastMathEnabled = NO` — on both the WGSL path and the cached-MSL
+  path, through one shared helper. With Metal's default (fast math on),
+  `tanh(x)` returned `NaN` for every tested `x ≥ 44.37` and `+0.0` (sign
+  lost) for `|x| ≤ 2^-25`, `gelu_tanh(x)` returned `NaN` for `x ≥ 10.1`,
+  and a `12.0 / 6.0` mean left a residue after subtraction. Results on
+  Metal may differ in the last bits from earlier releases, and
+  transcendentals may be slower. Found by the `borsalino-tensor` Metal
+  gate (Finding 3, PR #85).
+
+### Fixed (borsalino) — Metal: `arrayLength` of an empty binding is 0
+
+- naga writes `arrayLength` as `1 + (_buffer_sizes.sizeN - O - S) / T`,
+  which wraps for a 0-byte binding: the count came back huge — `2^30`
+  elements for a bare `f32` array (`2^28` for `vec3<f32>`/`vec4<f32>`,
+  16-byte stride; `2^29` for their `f16` counterparts) — so reductions over empty inputs hung and the
+  kernels' `i >= arrayLength(&output)` guards never returned. Every count naga
+  emits is now guarded — `((_buffer_sizes.sizeN < (O + S)) ? 0u : …)` —
+  and is identical to naga's value whenever an element fits.
+  `borsalino-tensor` on Metal: `gpu_sum_of_empty_input_is_zero` and
+  `typed_empty_contracts_match_harness_dispatched_results` pass (Finding
+  2, PR #85). The MSL cache format version is bumped again (2 → 3), so
+  MSL cached before this fix is a miss.
 
 ## [0.8.0] — 2026-10-23
 

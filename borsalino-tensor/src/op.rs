@@ -29,7 +29,9 @@ use crate::layout::{Shape, TensorLayout};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OpLevel {
     /// Elementwise and buffer ops: copy, cast, add, mul, broadcast_div,
-    /// gather.
+    /// gather, reshape (T4a — the view op: no kernel, no data movement;
+    /// the composed embedding path's `[S, H] <-> [B, heads, S, D]`
+    /// transitions).
     L0,
     /// Reductions: sum, attention-masked mean, rowwise L2 norm, max.
     ///
@@ -43,6 +45,37 @@ pub enum OpLevel {
     /// adversarial shape classes (subnormal spreads, non-power-of-2 dims,
     /// alignment-boundary offsets, empty batch/head dims).
     L2,
+    /// Activation and composition ops (issue #71): elementwise activations
+    /// start here (`relu`); the handover §3 compositions (layernorm, GELU,
+    /// softmax, attention, the fused 4-D mask) follow once the
+    /// transcendental tolerance classes land with them.
+    L3,
+}
+
+/// How a kernel's output compares to the CPU reference (T3, handover
+/// §5's tolerance classes).
+///
+/// Determinism ([`DeterminismClass`]) and equivalence are separate
+/// contracts: determinism is repeat-dispatch bit-for-bit on one door;
+/// equivalence is cross-door. Every op through T2c was linear, so
+/// cross-door comparison was exact by construction. L3 introduces
+/// transcendental functions, where the WGSL intrinsics and CPU `libm`
+/// are different implementations of the same function — the operator
+/// settled the design 2026-12-04: **measured-ulp tolerance** (the T2b
+/// `div`/`sqrt` doctrine, extended to the transcendental seams).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EquivalenceClass {
+    /// Bit-identical cross-door: both doors evaluate the same
+    /// single-rounded `fma`/arithmetic chain (the linear class — every
+    /// op through T2c, and pure permutations like `transpose`).
+    Exact,
+    /// Ulp-bounded at transcendental seams: the GPU's intrinsics
+    /// (`exp`, `tanh`) and the CPU's `libm` implementations differ by
+    /// measured ulp distances (pinned per seam by the `gpu_l3` probe
+    /// tests on real hardware, the T2b discipline). Accumulations are
+    /// still bit-exact where the op requests `fma` on both doors; NaN
+    /// compares by class; subnormals per the pinned FTZ/DAZ seam.
+    Transcendental,
 }
 
 /// The determinism a kernel must prove (handover §5).
@@ -132,11 +165,45 @@ pub enum ShapeRule {
     /// Attention-masked pooling over the token axis: `[B,S,D]` values +
     /// `[B,S]` mask -> `[B,D]` (`masked_mean`).
     MaskedPool,
+    /// 2-D transpose: `[R,C]` -> `[C,R]` (`transpose_2d`, issue #71 —
+    /// Katakuri's canonical weight layout is `[out, in]`; the swap removes
+    /// a per-consumer permute step before `matmul`).
+    Transpose2D,
     /// 2-D GEMM: `[M,K] x [K,N]` -> `[M,N]` (`matmul`).
     MatMul,
     /// Batched 4-D GEMM: `[B,H,S,D] x [B,H,D,T]` -> `[B,H,S,T]`
     /// (`batched_matmul`).
     BatchedMatMul,
+    /// Trailing-axis normalization with affine: values `[..., D]` (any
+    /// rank >= 1) + weight `[D]` + bias `[D]` -> the values' shape
+    /// (`layer_norm`, T3a). A zero trailing dimension rejects: the
+    /// statistics of an empty axis are not a contract value.
+    LayerNorm,
+    /// Transpose of the trailing two axes: `[..., S, D]` ->
+    /// `[..., D, S]` (any rank >= 2) (`transpose_last2`, T3a).
+    TransposeLast2,
+    /// Scaled dot-product attention with key-padding mask (T3b, the
+    /// composed form): `Q [B,H,S,D]` + `K [B,H,S,D]` +
+    /// `V [B,H,S,D]` + mask `[B,S]` -> `[B,H,S,D]` (the self-attention
+    /// shape; the mask is the tokenizer's 0/1 form).
+    Attention,
+    /// A view with a caller-declared shape (T4a): values `[any]` +
+    /// dims `[R]` (rank 1; the VALUES are the target dims, runtime
+    /// data) -> the dims' values as the output shape, element count
+    /// preserved exactly.
+    ///
+    /// The ONE rule whose output shape is data rather than an
+    /// inference. [`infer`](Self::infer) validates the dims port's
+    /// rank and then REFUSES with
+    /// [`ReshapeOutputIsData`](TensorError::ReshapeOutputIsData) — no
+    /// fabricated shape (T4a r1 P2: a placeholder return made the
+    /// generic check reject a valid `[2,3] -> [3,2]` reshape and
+    /// could have validated a wrong one). The sound generic gate for
+    /// a declared output is [`check`](Self::check), which for this
+    /// rule compares element COUNTS; the true output shape is the
+    /// dims' values, validated with the data by the CPU executable
+    /// and the typed door's `reshape`.
+    Reshape,
 }
 
 impl ShapeRule {
@@ -144,12 +211,19 @@ impl ShapeRule {
     #[must_use]
     pub const fn arity(self) -> usize {
         match self {
-            ShapeRule::Identity | ShapeRule::FullReduction | ShapeRule::RowReduction => 1,
+            ShapeRule::Identity
+            | ShapeRule::FullReduction
+            | ShapeRule::RowReduction
+            | ShapeRule::Transpose2D
+            | ShapeRule::TransposeLast2 => 1,
             ShapeRule::Broadcast
             | ShapeRule::RowSelect
             | ShapeRule::MaskedPool
             | ShapeRule::MatMul
             | ShapeRule::BatchedMatMul => 2,
+            ShapeRule::LayerNorm => 3,
+            ShapeRule::Attention => 4,
+            ShapeRule::Reshape => 2,
         }
     }
 
@@ -170,6 +244,7 @@ impl ShapeRule {
         }
         match self {
             ShapeRule::Identity => Ok(inputs[0].clone()),
+            ShapeRule::Transpose2D => transpose_2d(op, inputs[0]),
             ShapeRule::Broadcast => broadcast(op, inputs[0], inputs[1]),
             ShapeRule::RowSelect => row_select(op, inputs[0], inputs[1]),
             ShapeRule::FullReduction => Shape::new(&[]),
@@ -177,6 +252,25 @@ impl ShapeRule {
             ShapeRule::MaskedPool => masked_pool(op, inputs[0], inputs[1]),
             ShapeRule::MatMul => matmul(op, inputs[0], inputs[1]),
             ShapeRule::BatchedMatMul => batched_matmul(op, inputs[0], inputs[1]),
+            ShapeRule::LayerNorm => layer_norm(op, inputs[0], inputs[1], inputs[2]),
+            ShapeRule::TransposeLast2 => transpose_last2(op, inputs[0]),
+            ShapeRule::Attention => attention(op, inputs),
+            ShapeRule::Reshape => {
+                if inputs[1].rank() != 1 {
+                    return Err(TensorError::RankMismatch {
+                        op,
+                        port: 1,
+                        expected: "rank 1",
+                        got: inputs[1].rank(),
+                    });
+                }
+                // The output shape is the dims port's VALUES — runtime
+                // data this shape-only inference cannot see. Refuse
+                // rather than fabricate (T4a r1 P2): the executable
+                // and the typed door are the shape authorities, and
+                // `check` below validates a declared output by COUNT.
+                Err(TensorError::ReshapeOutputIsData { op })
+            }
         }
     }
 
@@ -193,6 +287,39 @@ impl ShapeRule {
         inputs: &[&Shape],
         output: &Shape,
     ) -> Result<(), TensorError> {
+        if self == ShapeRule::Reshape {
+            // The sound declared-output gate for the one data-shaped
+            // rule: a view preserves the element count exactly, so
+            // the declared output is valid iff its COUNT matches the
+            // operand's. The rule bypasses `infer` (which refuses for
+            // this rule), so it validates what `infer` would have:
+            // ARITY and the dims port's rank-1 form — the r2 #83 P1
+            // was an empty-inputs panic (inputs[0] before any check)
+            // and a rank-2 dims port silently passing.
+            if inputs.len() != self.arity() {
+                return Err(TensorError::ArityMismatch {
+                    op,
+                    expected: self.arity(),
+                    got: inputs.len(),
+                });
+            }
+            if inputs[1].rank() != 1 {
+                return Err(TensorError::RankMismatch {
+                    op,
+                    port: 1,
+                    expected: "rank 1",
+                    got: inputs[1].rank(),
+                });
+            }
+            if output.element_count() == inputs[0].element_count() {
+                return Ok(());
+            }
+            return Err(TensorError::ReshapeCountMismatch {
+                op,
+                expected: inputs[0].element_count(),
+                got: output.dims().to_vec(),
+            });
+        }
         let inferred = self.infer(op, inputs)?;
         if inferred == *output {
             Ok(())
@@ -222,6 +349,11 @@ pub trait TensorOp {
     const OUTPUT: PortSpec;
     /// The determinism class a T2 kernel must prove for this op.
     const DETERMINISM: DeterminismClass;
+    /// How the kernel's output compares to the CPU reference
+    /// (T3, handover §5): exact for the linear class, ulp-bounded at
+    /// transcendental seams for activations. Defaults to exact —
+    /// overriding it is a declaration, reviewed like any contract.
+    const EQUIVALENCE: EquivalenceClass = EquivalenceClass::Exact;
     /// The op's output-shape relation.
     const SHAPE_RULE: ShapeRule;
 
@@ -259,7 +391,7 @@ pub trait TensorOp {
 ///
 /// [`TensorError::ArityMismatch`], [`TensorError::DtypeMismatch`], or
 /// whatever the op's [`ShapeRule`] rejects.
-pub(crate) fn check_ports<O: TensorOp + ?Sized>(
+pub(crate) fn check_port_forms<O: TensorOp + ?Sized>(
     inputs: &[TensorLayout],
 ) -> Result<(), TensorError> {
     if inputs.len() != O::INPUTS.len() {
@@ -279,6 +411,15 @@ pub(crate) fn check_ports<O: TensorOp + ?Sized>(
             });
         }
     }
+    Ok(())
+}
+
+/// The full port gate: forms, then the shape rule's inference (whose
+/// output the gate only proves valid, never uses).
+pub(crate) fn check_ports<O: TensorOp + ?Sized>(
+    inputs: &[TensorLayout],
+) -> Result<(), TensorError> {
+    check_port_forms::<O>(inputs)?;
     let shapes: Vec<&Shape> = inputs.iter().map(TensorLayout::shape).collect();
     O::SHAPE_RULE.infer(O::NAME, &shapes).map(|_| ())
 }
@@ -361,6 +502,11 @@ fn masked_pool(op: &'static str, values: &Shape, mask: &Shape) -> Result<Shape, 
 }
 
 /// `[M,K] x [K,N]` -> `[M,N]`.
+fn transpose_2d(op: &'static str, input: &Shape) -> Result<Shape, TensorError> {
+    expect_rank(op, 0, input, 2)?;
+    Shape::new(&[input.dims()[1], input.dims()[0]])
+}
+
 fn matmul(op: &'static str, lhs: &Shape, rhs: &Shape) -> Result<Shape, TensorError> {
     expect_rank(op, 0, lhs, 2)?;
     expect_rank(op, 1, rhs, 2)?;
@@ -407,6 +553,110 @@ fn expect_rank(
                 3 => "rank 3",
                 4 => "rank 4",
                 _ => "rank",
+            },
+            got: shape.rank(),
+        })
+    }
+}
+
+/// Values `[..., D]` + weight `[D]` + bias `[D]` -> the values' shape.
+///
+/// Any rank >= 1 for the values; the weight and bias are rank 1 with the
+/// values' trailing dimension. A zero trailing dimension rejects
+/// (`EmptyTrailingAxis`): the mean and variance of an empty axis are
+/// undefined, and unlike a reduction there is no identity value to
+/// return — every output element needs the statistics. An empty LEADING
+/// shape (`[0, D]`) is fine: no rows, no elements, no dispatch.
+fn layer_norm(
+    op: &'static str,
+    values: &Shape,
+    weight: &Shape,
+    bias: &Shape,
+) -> Result<Shape, TensorError> {
+    expect_rank_min(op, 0, values, 1)?;
+    expect_rank(op, 1, weight, 1)?;
+    expect_rank(op, 2, bias, 1)?;
+    let d = *values.dims().last().expect("rank >= 1 checked");
+    if d == 0 {
+        return Err(TensorError::EmptyTrailingAxis { op });
+    }
+    if weight.dims() != [d] {
+        return Err(TensorError::InnerDimensionMismatch {
+            op,
+            lhs: d,
+            rhs: weight.dims()[0],
+        });
+    }
+    if bias.dims() != [d] {
+        return Err(TensorError::InnerDimensionMismatch {
+            op,
+            lhs: d,
+            rhs: bias.dims()[0],
+        });
+    }
+    Ok(values.clone())
+}
+
+/// `[..., S, D]` -> `[..., D, S]` (any rank >= 2).
+fn transpose_last2(op: &'static str, input: &Shape) -> Result<Shape, TensorError> {
+    expect_rank_min(op, 0, input, 2)?;
+    let dims = input.dims();
+    let mut out = dims.to_vec();
+    let n = out.len();
+    out.swap(n - 2, n - 1);
+    Shape::new(&out)
+}
+
+/// `Q [B,H,S,D]` + `K [B,H,S,D]` + `V [B,H,S,D]` + mask `[B,S]` ->
+/// `[B,H,S,D]` (T3b, the composed self-attention form).
+///
+/// Q, K, and V must agree on every dimension (heads and sequences are
+/// not broadcast against each other — attention heads are distinct
+/// projections). The mask is rank 2 with the batch and sequence axes
+/// matching. Empty `B`/`H`/`S`/`D` are legal at the shape level: the
+/// composition's empty contracts (see the op docs) handle them.
+fn attention(op: &'static str, inputs: &[&Shape]) -> Result<Shape, TensorError> {
+    for (port, input) in inputs.iter().enumerate().take(3) {
+        expect_rank(op, port, input, 4)?;
+    }
+    expect_rank(op, 3, inputs[3], 2)?;
+    for (port, other) in [(1, 0), (2, 0)] {
+        if inputs[port].dims() != inputs[other].dims() {
+            return Err(TensorError::BatchDimensionMismatch {
+                op,
+                lhs: inputs[other].dims().to_vec(),
+                rhs: inputs[port].dims().to_vec(),
+            });
+        }
+    }
+    if inputs[3].dims()[0] != inputs[0].dims()[0] || inputs[3].dims()[1] != inputs[0].dims()[2] {
+        return Err(TensorError::BroadcastIncompatible {
+            op,
+            lhs: inputs[0].dims().to_vec(),
+            rhs: inputs[3].dims().to_vec(),
+        });
+    }
+    Ok(inputs[0].clone())
+}
+
+/// Check that an operand has AT LEAST the rank its port requires
+/// (ops whose leading axes are arbitrary).
+fn expect_rank_min(
+    op: &'static str,
+    port: usize,
+    shape: &Shape,
+    expected: usize,
+) -> Result<(), TensorError> {
+    if shape.rank() >= expected {
+        Ok(())
+    } else {
+        Err(TensorError::RankMismatch {
+            op,
+            port,
+            expected: match expected {
+                1 => "rank 1 or more",
+                2 => "rank 2 or more",
+                _ => unreachable!("expect_rank_min is called with 1 or 2"),
             },
             got: shape.rank(),
         })
