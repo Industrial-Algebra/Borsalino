@@ -93,6 +93,25 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Run tests (metal)
         run: cargo test --features metal
+      # The tensor GPU suites gate on real Metal too:
+      # BORSALINO_TENSOR_REQUIRE_GPU makes a device-init failure a hard
+      # failure, never a silent skip. Exactly ONE test is excluded, by
+      # name: gpu_gelu_tanh_matches_cpu_within_measured_seams is the
+      # recorded Metal gelu_tanh residual — Metal's precise tanh differs
+      # from macOS libm by 1-2 binary32 spacings near saturation,
+      # amplified by the kernel's 1 + tanh cancellation. Operator
+      # decision 2026-12-17: excluded here, with this note, until the
+      # borsalino-tensor owners choose a per-backend ruler or a
+      # cancellation-free formula. See
+      # docs/plans/2026-12-13-metal-tensor-remediation-design.md §9 and
+      # PR #87's residual record. Any other failure fails this job.
+      # Serialization: this runner is a single self-hosted agent (one
+      # job at a time), cargo runs test targets sequentially, and
+      # serial_test serializes GPU tests within each process.
+      - name: Run tensor GPU suites (metal)
+        env:
+          BORSALINO_TENSOR_REQUIRE_GPU: "1"
+        run: cargo test -p borsalino-tensor --features gpu -- --skip gpu_gelu_tanh_matches_cpu_within_measured_seams
 
   doc:
     name: Documentation

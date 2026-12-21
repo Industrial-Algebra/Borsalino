@@ -30,6 +30,26 @@ pub enum TensorError {
         shape: Vec<u32>,
     },
 
+    /// A GPU dispatch failed at the Borsalino layer (compile, buffer
+    /// creation, submission, or readback). The op name names the kernel.
+    #[error("gpu dispatch of `{op}` failed: {message}")]
+    GpuDispatch {
+        /// The op's contract name (the kernel that was dispatched).
+        op: &'static str,
+        /// The backend error, stringified.
+        message: String,
+    },
+
+    /// A [`Shape::flatten`](crate::layout::Shape::flatten) target cannot
+    /// represent the element count: rank 1 needs one `u32` dimension, and
+    /// the count exceeds `u32::MAX`. Saturating would silently change the
+    /// element count, so flatten rejects instead (review r1 P1-1).
+    #[error("element count {count} exceeds u32::MAX and has no rank-1 shape")]
+    FlattenOverflow {
+        /// The unrepresentable element count.
+        count: u64,
+    },
+
     /// A layout's byte footprint does not fit in a `u64`.
     ///
     /// The element count can fit while `element count × dtype size` does
@@ -82,6 +102,31 @@ pub enum TensorError {
         expected: Dtype,
         /// The operand's dtype.
         got: Dtype,
+    },
+
+    /// A trailing-axis op found a zero trailing dimension: the
+    /// statistics of an empty axis are undefined, and unlike a
+    /// reduction there is no identity value to return.
+    #[error("op `{op}` requires a non-empty trailing axis (got 0)")]
+    EmptyTrailingAxis {
+        /// The op's contract name.
+        op: &'static str,
+    },
+
+    /// An attention mask operand holds a value outside `{0.0, 1.0}`
+    /// (T3b — the mask is the tokenizer's 0/1 form; partial attention
+    /// weights are not in the contract).
+    #[error("op `{op}` port {port} mask index {index} is {}, expected 0.0 or 1.0", f32::from_bits(*value_bits))]
+    InvalidMask {
+        /// The op's contract name.
+        op: &'static str,
+        /// Zero-based input port index (the mask port).
+        port: usize,
+        /// The offending element's flat index.
+        index: usize,
+        /// The offending value as bits (f32 is not `Eq`; the message
+        /// renders it via `from_bits`).
+        value_bits: u32,
     },
 
     /// An operand has the wrong rank for its port.
@@ -247,6 +292,96 @@ pub enum TensorError {
         pinned: Dtype,
         /// The dtype the manifest declares.
         manifest: Dtype,
+    },
+
+    /// A float operand carried a NaN or an infinity into an op.
+    ///
+    /// This is a T1 policy, not a T0 shape question: non-finite data is
+    /// rejected *before* any element is read, so a NaN can never silently
+    /// decide an ordering (a `max` tie-break) or poison a reduction. The
+    /// first offending element in row-major order is reported, so the same
+    /// input always names the same element.
+    ///
+    /// Only inputs are policed. An op's *output* may legitimately be
+    /// non-finite: `f32 -> f16` overflows to infinity at the contract
+    /// midpoint, and [`BroadcastDiv`](crate::ops::l0::BroadcastDiv) by zero
+    /// produces the IEEE-754 result rather than trapping.
+    #[error("op `{op}` port {port} has a non-finite value at element {index}")]
+    NonFiniteInput {
+        /// The op's contract name.
+        op: &'static str,
+        /// Zero-based input port index.
+        port: usize,
+        /// Index of the first offending element, in row-major order.
+        index: u64,
+    },
+
+    /// A gather index addresses a row the table does not have.
+    ///
+    /// Out-of-range indices are computed at run time, so they are a caller
+    /// error the op must report rather than a shape violation the T0 rule
+    /// can catch. The position of the offending index is reported, not just
+    /// its value, because the same value may be legal at another position.
+    #[error("op `{op}` index {index} at position {position} is out of range for {rows} row(s)")]
+    IndexOutOfRange {
+        /// The op's contract name.
+        op: &'static str,
+        /// Position of the offending index in the index operand.
+        position: u64,
+        /// The rejected index value.
+        index: u32,
+        /// Rows the table actually has.
+        rows: u32,
+    },
+
+    /// A composed-path configuration is dimensionally inconsistent
+    /// (T4a r1 P1): a zero row count / width / head count, a table
+    /// that is not an exact multiple of its rows, a width the heads do
+    /// not divide. The public-field encoder must fail through this
+    /// typed door, never a division panic.
+    #[error("path `{op}`: {message}")]
+    InvalidPathConfig {
+        /// The path's name.
+        op: &'static str,
+        /// The inconsistency, in words (each names the field).
+        message: String,
+    },
+
+    /// The op's output shape is runtime data (reshape's dims port
+    /// values), so [`infer_shape`](crate::op::TensorOp::infer_shape)
+    /// refuses rather than fabricating a shape (T4a r1 P2): declare
+    /// the output and check by element count.
+    #[error(
+        "op `{op}` output shape is runtime data (the dims port's values); declare it and check by count"
+    )]
+    ReshapeOutputIsData {
+        /// The op's contract name.
+        op: &'static str,
+    },
+
+    /// A reshape's declared shape disagrees with the operand's element
+    /// count — a view preserves the count exactly; it is not a resize.
+    #[error("op `{op}` cannot reshape {expected} elements into {got:?}")]
+    ReshapeCountMismatch {
+        /// The op's contract name.
+        op: &'static str,
+        /// The element count the operand carries.
+        expected: u64,
+        /// The declared shape (whose product is the mismatching count).
+        got: Vec<u32>,
+    },
+
+    /// A reduction with no identity element was given an empty operand.
+    ///
+    /// `sum` over an empty tensor is `0` and `rowwise_l2_norm` of an empty
+    /// row is `0` — both are their algebra's identity. `max` has no such
+    /// value that is representable as data, so it rejects the call instead
+    /// of inventing `-inf` (which would put a non-finite number into an
+    /// otherwise finite pipeline).
+    #[error("op `{op}` needs at least one element, got an empty operand")]
+    EmptyReduction {
+        /// The op's contract name.
+        op: &'static str,
     },
 
     /// A dtype that is not the f32 contract reached a contract boundary.
