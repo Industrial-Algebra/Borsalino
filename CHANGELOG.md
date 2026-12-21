@@ -2,6 +2,18 @@
 
 All notable changes to Borsalino are documented in this file.
 
+## [0.9.1] — 2026-12-21
+
+### Fixed — the publish workflow's pin guard (the v0.9.0 tag's failure)
+
+- The root 0.9.0 published on the v0.9.0 tag, but the pin guard then
+  failed on its own string comparison: `cargo metadata` normalizes
+  the tensor crate's `borsalino = "0.9"` requirement to `"^0.9"`, so
+  the guard compared `"^0.9"` against `"0.9.0"` and refused. The
+  guard now strips the caret before comparing. This patch release
+  carries the corrected guard and publishes the root 0.9.1 and
+  borsalino-tensor 0.1.0 (pinned to `borsalino 0.9.1`) together.
+
 ## [0.9.0] — 2026-12-18
 
 The tensor compute layer ships for real: **borsalino-tensor 0.1.0**
