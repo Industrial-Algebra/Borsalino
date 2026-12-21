@@ -2,7 +2,60 @@
 
 All notable changes to Borsalino are documented in this file.
 
-## [Unreleased]
+## [0.9.0] — 2026-12-18
+
+The tensor compute layer ships for real: **borsalino-tensor 0.1.0**
+publishes alongside the root — the typed op-set contract (T0), the CPU
+reference, the GPU door (Vulkan + Metal), the fused attention, and the
+golden-verified embedding path. The release was held one cycle by the
+Metal tensor gate (PR #85) while the substrate's Metal path was
+remediated (PRs #86–#91) — the hold cleared with every finding fixed
+and measured.
+
+### Changed — the two-crate release train
+
+- The release workflow now publishes **borsalino-tensor** after the
+  root, with a version-pin guard (the tensor crate's `borsalino` dep
+  must match the root's publishing version) and a namespaced
+  `borsalino-tensor-v*` tag. The tensor crate versions independently
+  (0.1.0 here); its `borsalino` dep tracks the root at 0.9.
+
+### Fixed — Metal tensor gate remediation (PRs #86–#91, Hantaro)
+
+- The tensor GPU suite on Metal: **59/37 → 97/1** at `d19dca5`
+  (the one remaining failure is the recorded `gelu_tanh` residual,
+  below). `exp` (1 ulp / 32), `tanh` (2 ulp / 2), `1/sqrt` (1 ulp / 2),
+  `softmax` (2 ulp / 64), `layer_norm` (2.52e-7), composed and fused
+  attention (~7e-7), and the golden path (5.36e-7) all sit within
+  bounds. Fused-vs-composed bit-exactness is **verified, no longer
+  vacuous** — the Finding-1 miscompile had zeroed `params` buffers so
+  both doors produced all-zero outputs and any bit-comparison passed.
+- **Finding 1 (#86)**: the MSL fix-up keeps each storage binding's
+  element type (was: every array rewritten to `float*`; `array<u32>`
+  params read as float→uint conversions → `0u`). The on-disk MSL cache
+  is format-versioned.
+- **Finding 2 (#89)**: `arrayLength` of an empty binding is 0 (naga's
+  count underflowed to 2^30 on a 0-byte buffer → a ~78s GPU hang and
+  `NaN` on sum-of-empty). Every count naga emits is guarded.
+- **Finding 3 (#87/#88)**: every Metal library compiles with
+  `fastMathEnabled = NO` — the default's `tanh` returned `NaN` at
+  x ≥ 44.37 and flushed small inputs to `+0.0`; `gelu_tanh` inherited
+  the `NaN` at x ≥ 10.1. Metal results may differ in the last bits
+  from earlier releases; transcendentals may be slower.
+- **CI (#90)**: the macOS job now gates the tensor GPU suites
+  (previously it ran the root package only — the whole tensor Metal
+  gap). One named exclusion: the `gelu_tanh` residual.
+- **The open `gelu_tanh` seam** (recorded, not fixed, operator's
+  decision): 29/515 probe samples on negative x ∈ [-5.145, -3.432]
+  exceed the 1e-4 ruler (worst 2.98e-1; nine violators return `-0.0`).
+  Metal's precise `tanh` differs from macOS libm by 1–2 spacings near
+  saturation; the kernel's `1 + tanh` cancellation amplifies it past
+  the bound. The candidate fix for the tensor owners: a per-backend
+  ruler for negative inputs with |arg| ≳ 4.1, or the cancellation-free
+  `x / (1 + exp(-2·arg))` form. The real Metal crossover table
+  (min-of-5, 13 shapes) is recorded in the remediation doc — fused
+  wins only at the smallest shapes there, composed from S ≈ 64.
+
 
 ### Added (borsalino-tensor) — T4a: the golden embedding path
 
