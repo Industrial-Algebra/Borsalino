@@ -34,6 +34,9 @@ jobs:
         run: |
           CARGO_VERSION=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "borsalino") | .version')
           PIN=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "borsalino-tensor") | .dependencies[] | select(.name == "borsalino") | .req' | head -1)
+          # cargo metadata normalizes the requirement ("0.9" -> "^0.9"):
+          # strip the caret before comparing against the root's version.
+          PIN="${PIN#^}"
           if [ "$PIN" != "$CARGO_VERSION" ]; then
             echo "borsalino-tensor pins borsalino $PIN, but the root publishes $CARGO_VERSION — update the tensor crate's borsalino dep in the release PR"
             exit 1
